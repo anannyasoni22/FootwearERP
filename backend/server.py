@@ -5785,6 +5785,20 @@ async def import_dispatch_configured(
             u["email"],
         )
 
+        # ── Phase 4 auto-materialise: refresh online_profitability_daily
+        # for the packing-date range this dispatch file covered.
+        try:
+            packed_dates = [c.get("packed_on") for c in canonical_rows if c.get("packed_on")]
+            if packed_dates:
+                d_from = min(packed_dates)[:10]
+                d_to   = max(packed_dates)[:10]
+                summary = await _materialise_profitability_range(
+                    platform=platform_lc, date_from=d_from, date_to=d_to,
+                )
+                committed["profitability_rollup"] = summary
+        except Exception as e:
+            log.warning(f"Auto-materialise profitability failed after dispatch import: {e}")
+
     return {
         "platform":           platform_lc,
         "role":               "dispatch",
@@ -6339,6 +6353,21 @@ async def import_monthly_report(
             u["email"],
         )
 
+        # ── Phase 4 auto-materialise: refresh online_profitability_daily
+        # for the date range this monthly file covered. Non-fatal — a
+        # failure here must NOT roll back the import.
+        try:
+            packed_dates = [c.get("packed_on") for c in canonical_rows if c.get("packed_on")]
+            if packed_dates:
+                d_from = min(packed_dates)[:10]
+                d_to   = max(packed_dates)[:10]
+                summary = await _materialise_profitability_range(
+                    platform=platform_lc, date_from=d_from, date_to=d_to,
+                )
+                committed["profitability_rollup"] = summary
+        except Exception as e:
+            log.warning(f"Auto-materialise profitability failed after monthly import: {e}")
+
     return {
         "platform":           platform_lc,
         "role":               "monthly_report",
@@ -6459,6 +6488,14 @@ _PENDING_AMOUNT_FIELDS = [
     "amount_pending_settlement_prepaid",
 ]
 
+# Customer_Paid_Amount column names to look for when running the sample
+# validation "Settled_Amount + Sum(fees) ≈ Customer_Paid_Amount".
+_CUSTOMER_PAID_FIELDS = [
+    "customer_paid_amount_postpaid",
+    "customer_paid_amount_prepaid",
+    "customer_paid_amount",
+]
+
 
 async def _collection_exists(name: str) -> bool:
     """True iff a MongoDB collection with this name exists."""
@@ -6545,6 +6582,27 @@ async def online_profitability(
     and a per-style breakdown with return rate.
     """
     await get_current_user(request)
+    result = await _compute_online_profitability(
+        platform=platform, date_from=date_from, date_to=date_to, style_id=style_id,
+    )
+    if materialise:
+        await _materialise_profitability_snapshot(
+            platform=platform, date_from=date_from, date_to=date_to,
+            style_id=style_id, result=result,
+        )
+        result["materialised"] = True
+    return result
+
+
+async def _compute_online_profitability(
+    platform:  Optional[str],
+    date_from: Optional[str],
+    date_to:   Optional[str],
+    style_id:  Optional[str],
+) -> Dict[str, Any]:
+    """Core compute — extracted from the HTTP endpoint so the same logic
+    is used by (a) the live GET, (b) the daily rollup materialiser, and
+    (c) auto-recompute hooks fired from data-import endpoints."""
 
     notes: List[str] = []
 
@@ -6570,16 +6628,17 @@ async def online_profitability(
             "units_sold":  {"$sum": {"$ifNull": ["$qty", 1]}},
             # Item-file revenue is a fallback when settlements aren't yet imported.
             "item_final_amount": {"$sum": {"$ifNull": ["$final_amount", 0]}},
+            "order_release_ids": {"$addToSet": "$order_release_id"},
         }},
     ]
-    sold_rows = await db.online_order_items.aggregate(sold_pipeline).to_list(2000)
+    sold_rows = await db.online_order_items.aggregate(sold_pipeline).to_list(5000)
 
     # ── Returned units (for return_rate_pct in by_style) ──
     ret_pipeline = [
         {"$match": {**item_match, "was_returned_to_stock": True}},
         {"$group": {"_id": "$style_id", "returned_units": {"$sum": {"$ifNull": ["$qty", 1]}}}},
     ]
-    ret_rows = await db.online_order_items.aggregate(ret_pipeline).to_list(2000)
+    ret_rows = await db.online_order_items.aggregate(ret_pipeline).to_list(5000)
     returned_by_style = {str(r["_id"]): r["returned_units"] for r in ret_rows if r.get("_id")}
 
     # ── STEP B — COGS per style (from the SAME costing engine used by B2B) ──
@@ -6608,8 +6667,8 @@ async def online_profitability(
     # ── STEPS C, D, E, F — settlement-derived numbers ──
     settle_match = _build_settlement_match(platform, date_from, date_to, style_id)
 
-    fwd_exists = await _collection_exists("settlement_forward")
-    rev_exists = await _collection_exists("settlement_reverse")
+    fwd_exists    = await _collection_exists("settlement_forward")
+    rev_exists    = await _collection_exists("settlement_reverse")
     fwd_un_exists = await _collection_exists("settlement_unsettled_forward")
     rev_un_exists = await _collection_exists("settlement_unsettled_reverse")
     phase_3_available = (fwd_exists or rev_exists or fwd_un_exists or rev_un_exists)
@@ -6649,6 +6708,26 @@ async def online_profitability(
         await _sum_settlement_fields("settlement_reverse",           _LOGISTICS_FEE_FIELDS, settle_match)
       + await _sum_settlement_fields("settlement_unsettled_reverse", _LOGISTICS_FEE_FIELDS, settle_match)
     )
+
+    # ── Per-style settlement joins ──
+    # Try to attribute settled revenue + fees per style by looking up
+    # order_release_id → online_order_items.style_id from Phase 2 data.
+    per_style_revenue_settled: Dict[str, float] = {}
+    per_style_fees:            Dict[str, float] = {}
+    if phase_3_available and fwd_exists:
+        try:
+            per_style_revenue_settled, per_style_fees = \
+                await _per_style_settlement_split(settle_match, sold_rows)
+        except Exception as e:
+            log.warning(f"per-style settlement split failed: {e}")
+
+    # ── Sample validation: Settled_Amount + Sum(fees) vs Customer_Paid_Amount ──
+    fees_interpretation: Dict[str, Any] = {"available": False}
+    if fwd_exists:
+        try:
+            fees_interpretation = await _validate_settled_plus_fees(settle_match)
+        except Exception as e:
+            log.warning(f"validate_settled_plus_fees failed: {e}")
 
     # ── Assemble per-style breakdown ──
     by_style: List[Dict[str, Any]] = []
@@ -6696,33 +6775,43 @@ async def online_profitability(
     gross_profit = revenue_used_for_profit - total_net_cogs
     gross_margin_pct = ((gross_profit / revenue_used_for_profit) * 100) if revenue_used_for_profit else 0.0
 
-    # Per-style profit (only meaningful once Phase 3 is up; before then
-    # we allocate item_revenue_fallback proportionally).
+    # Per-style profit — use settlement-derived per-style revenue when
+    # available, otherwise fall back to item_revenue_fallback.
     for row in by_style:
-        row_rev = 0.0
-        if phase_3_available:
-            # We don't (yet) have per-style settlement joins, so leave
-            # revenue_settled 0 at row level — total is reported above.
-            # A future refinement will do per-style joins via
-            # settlement.style_id when Phase 3 populates it.
-            row_rev = 0.0
+        sid_str = row.get("style_id") or ""
+        if phase_3_available and sid_str in per_style_revenue_settled:
+            row_rev = float(per_style_revenue_settled.get(sid_str, 0.0))
+            row["revenue_source"] = "settlement_forward"
         else:
             row_rev = float(row.get("item_revenue_fallback") or 0)
+            row["revenue_source"] = "item_final_amount"
         row["revenue_settled"] = round(row_rev, 2)
+        row["platform_fees"]   = round(float(per_style_fees.get(sid_str, 0.0)), 2)
         row["profit"]          = round(row_rev - row["cogs"], 2)
         row["margin_pct"]      = round(((row["profit"] / row_rev) * 100) if row_rev else 0.0, 2)
 
     # ── Platform-fees interpretation note (from spec) ──
-    notes.append(
-        "Platform fees interpretation: Myntra typically nets platform fees "
-        "OUT of Settled_Amount BEFORE reporting it. So `total_platform_fees` "
-        "here is INFORMATIONAL — do NOT subtract it again from "
-        "total_revenue_settled. Validate on a sample row that Settled_Amount "
-        "+ Sum(fees) ≈ Customer_Paid_Amount before changing this "
-        "assumption. Phase 3 will surface both interpretations side-by-side."
-    )
+    if fees_interpretation.get("available"):
+        interp_note = (
+            f"Sample validation: on {fees_interpretation['sample_size']} forward rows, "
+            f"Settled_Amount = ₹{fees_interpretation['settled_sum']:.2f}, "
+            f"Sum(fees) = ₹{fees_interpretation['fees_sum']:.2f}, "
+            f"Customer_Paid_Amount = ₹{fees_interpretation['customer_paid_sum']:.2f}. "
+            f"Interpretation: {fees_interpretation['interpretation']}. "
+            f"total_platform_fees is reported {fees_interpretation['treated_as'].upper()}."
+        )
+        notes.append(interp_note)
+    else:
+        notes.append(
+            "Platform fees interpretation: Myntra typically nets platform fees "
+            "OUT of Settled_Amount BEFORE reporting it. So `total_platform_fees` "
+            "here is INFORMATIONAL — do NOT subtract it again from "
+            "total_revenue_settled. Validate on a sample row that Settled_Amount "
+            "+ Sum(fees) ≈ Customer_Paid_Amount before changing this "
+            "assumption. Phase 3 will surface both interpretations side-by-side."
+        )
 
-    result = {
+    return {
         "period":                    {"from": date_from, "to": date_to},
         "platform":                  platform,
         "style_id":                  style_id,
@@ -6736,26 +6825,243 @@ async def online_profitability(
         "gross_margin_pct":          round(gross_margin_pct, 2),
         "revenue_source_used":       revenue_source,
         "phase_3_available":         phase_3_available,
+        "fees_interpretation":       fees_interpretation,
         "notes":                     notes,
         "by_style":                  by_style,
     }
 
-    # ── Optional materialisation to online_profitability_daily ──
-    if materialise:
-        key = {
-            "platform":  platform,
-            "date_from": date_from,
-            "date_to":   date_to,
-            "style_id":  style_id,
-        }
-        await db.online_profitability_daily.update_one(
-            key,
-            {"$set": {**key, **result, "computed_at": now_iso()}},
-            upsert=True,
-        )
-        result["materialised"] = True
 
-    return result
+async def _per_style_settlement_split(
+    settle_match: Dict[str, Any],
+    sold_rows:    List[Dict[str, Any]],
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Attribute settled revenue and platform fees per style, using
+    order_release_id as the join key back to online_order_items.style_id.
+
+    Returns (revenue_by_style_id_str, fees_by_style_id_str).
+    """
+    revenue_by_style: Dict[str, float] = defaultdict(float)
+    fees_by_style:    Dict[str, float] = defaultdict(float)
+
+    # 1) Prefer settlement rows that already carry style_id (future Phase 3 shape).
+    for coll_name, sign in (("settlement_forward", 1.0), ("settlement_reverse", -1.0)):
+        if not await _collection_exists(coll_name):
+            continue
+        pipeline = [
+            {"$match": {**settle_match, "style_id": {"$ne": None}}},
+            {"$group": {
+                "_id": "$style_id",
+                "rev": {"$sum": {"$add": [
+                    {"$ifNull": [f"${f}", 0]} for f in _SETTLED_AMOUNT_FIELDS
+                ]}},
+                "fees": {"$sum": {"$add": [
+                    {"$ifNull": [f"${f}", 0]} for f in _PLATFORM_FEE_FIELDS
+                ]}},
+            }},
+        ]
+        agg = await db[coll_name].aggregate(pipeline).to_list(5000)
+        for row in agg:
+            sid_str = str(row["_id"])
+            revenue_by_style[sid_str] += sign * float(row.get("rev") or 0)
+            fees_by_style[sid_str]    += sign * float(row.get("fees") or 0)
+
+    # 2) For settlement rows WITHOUT style_id, join via order_release_id
+    #    → online_order_items to attribute. Uses a $lookup pipeline.
+    for coll_name, sign in (("settlement_forward", 1.0), ("settlement_reverse", -1.0)):
+        if not await _collection_exists(coll_name):
+            continue
+        pipeline = [
+            {"$match": {**settle_match, "style_id": None, "order_release_id": {"$ne": None}}},
+            {"$lookup": {
+                "from":         "online_order_items",
+                "localField":   "order_release_id",
+                "foreignField": "order_release_id",
+                "as":           "items",
+            }},
+            {"$unwind": "$items"},
+            {"$group": {
+                "_id": "$items.style_id",
+                "rev": {"$sum": {"$add": [
+                    {"$ifNull": [f"${f}", 0]} for f in _SETTLED_AMOUNT_FIELDS
+                ]}},
+                "fees": {"$sum": {"$add": [
+                    {"$ifNull": [f"${f}", 0]} for f in _PLATFORM_FEE_FIELDS
+                ]}},
+            }},
+        ]
+        try:
+            agg = await db[coll_name].aggregate(pipeline, allowDiskUse=True).to_list(5000)
+        except Exception as e:
+            log.warning(f"per-style lookup on {coll_name} failed: {e}")
+            agg = []
+        for row in agg:
+            sid = row.get("_id")
+            if not sid: continue
+            sid_str = str(sid)
+            revenue_by_style[sid_str] += sign * float(row.get("rev") or 0)
+            fees_by_style[sid_str]    += sign * float(row.get("fees") or 0)
+
+    return dict(revenue_by_style), dict(fees_by_style)
+
+
+async def _validate_settled_plus_fees(
+    settle_match: Dict[str, Any],
+    sample_size: int = 50,
+) -> Dict[str, Any]:
+    """Fetch a small sample of forward settlement rows and check whether
+    Settled_Amount + Sum(fees) ≈ Customer_Paid_Amount.
+
+    Returns:
+      {
+        available: True,
+        sample_size, settled_sum, fees_sum, customer_paid_sum,
+        interpretation: "fees_already_netted" | "fees_not_netted" | "inconclusive",
+        treated_as: "informational" | "subtracted_again",
+      }
+    or {available: False, reason: "..."} when the sample can't be built.
+    """
+    coll = db["settlement_forward"]
+    docs = await coll.find(settle_match).limit(sample_size).to_list(sample_size)
+    if not docs:
+        return {"available": False, "reason": "No forward settlement rows in range."}
+
+    settled_sum       = 0.0
+    fees_sum          = 0.0
+    customer_paid_sum = 0.0
+    cp_hits           = 0
+    for d in docs:
+        settled_sum += sum(float(d.get(f) or 0) for f in _SETTLED_AMOUNT_FIELDS)
+        fees_sum    += sum(float(d.get(f) or 0) for f in _PLATFORM_FEE_FIELDS)
+        for f in _CUSTOMER_PAID_FIELDS:
+            v = d.get(f)
+            if v not in (None, "", 0):
+                customer_paid_sum += float(v)
+                cp_hits += 1
+                break
+
+    if cp_hits == 0 or customer_paid_sum <= 0:
+        return {"available": False, "reason": "No Customer_Paid_Amount column populated on sample."}
+
+    total_with_fees = settled_sum + fees_sum
+    # ±2% tolerance — Myntra rounds & GST composition varies row to row.
+    if abs(total_with_fees - customer_paid_sum) / customer_paid_sum <= 0.02:
+        interpretation = "fees_already_netted"
+        treated_as     = "informational"
+    elif abs(settled_sum - customer_paid_sum) / customer_paid_sum <= 0.02:
+        interpretation = "fees_not_netted"
+        treated_as     = "subtracted_again"
+    else:
+        interpretation = "inconclusive"
+        treated_as     = "informational"
+
+    return {
+        "available":         True,
+        "sample_size":       len(docs),
+        "settled_sum":       round(settled_sum, 2),
+        "fees_sum":          round(fees_sum, 2),
+        "customer_paid_sum": round(customer_paid_sum, 2),
+        "settled_plus_fees": round(total_with_fees, 2),
+        "interpretation":    interpretation,
+        "treated_as":        treated_as,
+    }
+
+
+async def _materialise_profitability_snapshot(
+    platform:  Optional[str],
+    date_from: Optional[str],
+    date_to:   Optional[str],
+    style_id:  Optional[str],
+    result:    Dict[str, Any],
+) -> None:
+    """Upsert a computed profitability result into online_profitability_daily,
+    keyed by (platform, date_from, date_to, style_id)."""
+    key = {
+        "platform":  platform,
+        "date_from": date_from,
+        "date_to":   date_to,
+        "style_id":  style_id,
+    }
+    await db.online_profitability_daily.update_one(
+        key,
+        {"$set": {**key, **result, "computed_at": now_iso()}},
+        upsert=True,
+    )
+
+
+async def _materialise_profitability_range(
+    platform:  Optional[str],
+    date_from: Optional[str],
+    date_to:   Optional[str],
+) -> Dict[str, Any]:
+    """Rebuild the daily rollups for every day in [date_from, date_to] and
+    also the whole-range aggregate. Idempotent (upserts). Called from
+    data-import endpoints so dashboards read from a hot table.
+
+    Returns a summary: {days_rebuilt, aggregate_computed_at}.
+    """
+    from datetime import date as _date
+    days_rebuilt = 0
+    if date_from and date_to:
+        try:
+            d_from = _date.fromisoformat(date_from)
+            d_to   = _date.fromisoformat(date_to)
+        except ValueError:
+            d_from = d_to = None
+        if d_from and d_to and d_from <= d_to:
+            d = d_from
+            while d <= d_to:
+                iso = d.isoformat()
+                try:
+                    day_result = await _compute_online_profitability(
+                        platform=platform, date_from=iso, date_to=iso, style_id=None,
+                    )
+                    await _materialise_profitability_snapshot(
+                        platform=platform, date_from=iso, date_to=iso,
+                        style_id=None, result=day_result,
+                    )
+                    days_rebuilt += 1
+                except Exception as e:
+                    log.warning(f"Day rollup failed for {iso}/{platform}: {e}")
+                d = _date.fromordinal(d.toordinal() + 1)
+
+    # Whole-range aggregate
+    agg_result = await _compute_online_profitability(
+        platform=platform, date_from=date_from, date_to=date_to, style_id=None,
+    )
+    await _materialise_profitability_snapshot(
+        platform=platform, date_from=date_from, date_to=date_to,
+        style_id=None, result=agg_result,
+    )
+    return {
+        "days_rebuilt":          days_rebuilt,
+        "aggregate_computed_at": now_iso(),
+    }
+
+
+@api.post("/reports/online-profitability/rebuild")
+async def rebuild_online_profitability(
+    request:  Request,
+    platform: Optional[str] = None,
+    date_from: Optional[str] = Query(None, description="YYYY-MM-DD (inclusive)"),
+    date_to:   Optional[str] = Query(None, description="YYYY-MM-DD (inclusive)"),
+):
+    """Manually rebuild the online_profitability_daily rollup for a given
+    platform + date range. Admin/manager only. Used by ops when they've
+    corrected settlement / dispatch / monthly-report data and want the
+    cached rollup to reflect the new numbers immediately.
+    """
+    u = await get_current_user(request); require_roles("admin", "manager")(u)
+    summary = await _materialise_profitability_range(
+        platform=platform, date_from=date_from, date_to=date_to,
+    )
+    await log_activity(
+        "REBUILD", "online_profitability",
+        f"Rebuilt profitability rollup for platform={platform or '(all)'} "
+        f"{date_from or '-'}..{date_to or '-'}: {summary['days_rebuilt']} days.",
+        u["email"],
+    )
+    return {"ok": True, "platform": platform, "period": {"from": date_from, "to": date_to}, **summary}
+
 
 
 @api.get("/reports/online-profitability-materialised")
@@ -11896,6 +12202,13 @@ async def on_startup():
             log.info("Loaded custom company profile from DB.")
     except Exception as e:
         log.warning(f"Could not load company profile from DB: {e}")
+    try:
+        await db.online_profitability_daily.create_index(
+            [("platform", 1), ("date_from", 1), ("date_to", 1), ("style_id", 1)],
+            unique=True, name="profitability_daily_key",
+        )
+    except Exception as e:
+        log.warning(f"Could not create online_profitability_daily index: {e}")
     log.info("Startup complete; admin seeded.")
 
 @app.on_event("shutdown")

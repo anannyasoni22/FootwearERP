@@ -82,7 +82,29 @@ Build a comprehensive local/cloud B2B footwear manufacturing ERP. Costing calcul
 - Backend: 19/19 pytest passed
 - Frontend: 100% (all critical flows verified: Invoices list, modal, GRN dialog, Payment dialog, Clients list, Tally Ledger modal with aging)
 
-## Iteration 14 (2026-02 — current fork) — Siyaram PO extraction
+## Iteration 15 (2026-01) — Online Profitability Engine (Phase 4)
+**Cost of goods actually sold vs revenue actually received, per period/platform/style.**
+- **`GET /api/reports/online-profitability`** — 6-step reconciliation:
+  A) Net units sold from `online_order_items.is_net_sold=true` (Phase 2 classification)
+  B) Net COGS via existing `compute_style_costing()` — same engine as B2B, one source of truth
+  C) Revenue settled = `settlement_forward.settled_amount_*` − `settlement_reverse.settled_amount_*`
+  D) Revenue pending = same shape over `settlement_unsettled_forward/reverse`
+  E) Platform fees = commission + fixed_fee + logistics_fwd + pick_and_pack + tech_enablement + royalty (forward − reverse). Reported INFORMATIONAL — Myntra already nets them out of Settled_Amount.
+  F) Cost-of-returns logistics = reverse-side logistics rows surfaced separately so RTO drag is visible even when inventory is restocked.
+- **Per-style breakdown**: units_sold, returned_units, unit_cogs, cogs, revenue_settled, platform_fees, profit, margin_pct, return_rate_pct = returned/(returned+sold)×100. Attribution via `order_release_id → online_order_items.style_id` `$lookup` join (or direct `style_id` on settlement rows when Phase 3 populates it).
+- **Sample validation of fee interpretation**: fetches a sample of forward rows, computes `Settled_Amount + Sum(fees) vs Customer_Paid_Amount`, tags the result `fees_already_netted` | `fees_not_netted` | `inconclusive` (±2 % tolerance) and surfaces the raw sums in the response so the ops team can override if the assumption is wrong.
+- **Materialised rollup**: `online_profitability_daily` collection, keyed by `(platform, date_from, date_to, style_id)`. Populated by:
+  1. `POST /api/reports/online-profitability/rebuild?platform=&date_from=&date_to=` — manual full rebuild (admin/manager).
+  2. Auto-hooks on `POST /api/online-orders/monthly-report-import` and `POST /api/online-orders/dispatch-import` (non-dry runs only) — recomputes the affected date range (per-day + aggregate) at end of import. Failures here are logged but never roll back the import.
+- **`GET /api/reports/online-profitability-materialised`** — fast dashboard read of the last N snapshots.
+- **Graceful degradation** — when Phase 3 settlement collections don't exist yet, revenue/fees/logistics all return 0 and the endpoint falls back to `online_order_items.final_amount` for a best-effort profit line, marking `revenue_source_used` accordingly. Numbers flow the instant Phase 3 lands, zero code change.
+
+### Verified
+- Seeded 1 style w/ BOM (unit COGS ₹281.25), 10 net-sold + 2 returned `online_order_items`, 10 fwd + 2 rev settlement rows. Endpoint returns: sold=10, cogs=2812.5, revenue_settled=7200, platform_fees=2500, cost_of_returns_logistics=80, gross_profit=4387.5, gross_margin_pct=60.94%, by_style[0].return_rate_pct=16.67%. `phase_3_available=true`, `revenue_source_used=settlement_forward - settlement_reverse`, sample validation reported.
+- Manual rebuild endpoint materialised 3 daily + 1 aggregate snapshot; `online_profitability_daily` unique index prevents duplicates.
+
+
+## Iteration 14 (2026-02) — Siyaram PO extraction
 **P0 fix: Multi-page Siyaram PO extraction**
 - `_siyaram_text_block_parse` walks the entire text stream of multi-page Siyaram POs (where the table header row appears only on page 1 and page 3 has no extractable table at all).
 - For each numeric data row (`<sr> <qty> PCS <rate> <disc> <cgst> <%> <%> <amount>`), the parser scans neighbouring lines (bounded by the previous/next numeric row) for:
