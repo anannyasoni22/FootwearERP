@@ -103,6 +103,30 @@ Build a comprehensive local/cloud B2B footwear manufacturing ERP. Costing calcul
 - Seeded 1 style w/ BOM (unit COGS ₹281.25), 10 net-sold + 2 returned `online_order_items`, 10 fwd + 2 rev settlement rows. Endpoint returns: sold=10, cogs=2812.5, revenue_settled=7200, platform_fees=2500, cost_of_returns_logistics=80, gross_profit=4387.5, gross_margin_pct=60.94%, by_style[0].return_rate_pct=16.67%. `phase_3_available=true`, `revenue_source_used=settlement_forward - settlement_reverse`, sample validation reported.
 - Manual rebuild endpoint materialised 3 daily + 1 aggregate snapshot; `online_profitability_daily` unique index prevents duplicates.
 
+## Iteration 16 (2026-01) — Visual Insights Report (Profitability UI)
+- New page **`/online-profitability`** (`OnlineProfitability.jsx`) mounted in the "Online Commerce" nav group.
+  - Filters: platform / date_from / date_to / style / bucket (day|week), Apply button.
+  - **7 headline stat tiles**: Net Units Sold, Total COGS, Revenue Settled, Gross Profit, Gross Margin %, Return/RTO Rate %, Return Logistics Cost.
+  - Separate blue **"Revenue Pending — NOT YET RECEIVED"** callout so pending settlement never gets mistaken for realised profit.
+  - **Fees interpretation panel** — surfaces the sample validation of Settled + Fees vs Customer_Paid_Amount so ops can verify Myntra's netting assumption.
+  - **3 Recharts** matching Reports.jsx conventions:
+    1. Line chart — daily/weekly trend of Packed vs Returned vs Net Sold (RTO drag over time).
+    2. Bar chart — Revenue vs COGS vs Profit per bucket.
+    3. Stacked bar — Fee creep (commission / fixed / logistics fwd / logistics rev / pick&pack / tech / royalty).
+  - **Liquidation Candidates table** — by_style sorted by `profit` ascending, with `LOSS` badge on negative-profit rows and red-highlighted return_rate ≥ 20% cells. Directly feeds Phase 9 liquidation triage.
+  - **Download Report** button → downloads xlsx via new `GET /api/reports/online-profitability/export` (3 sheets: Summary, By Style, Notes).
+  - **Rebuild Rollup** button → `POST /api/reports/online-profitability/rebuild` for on-demand cache refresh.
+- New backend endpoints:
+  - `GET /api/reports/online-profitability/trend?platform&date_from&date_to&bucket=day|week&style_id` — per-bucket rows for the trend/revenue/fee charts.
+  - `GET /api/reports/online-profitability/export?...` — StreamingResponse xlsx with Summary + By Style + Notes sheets.
+- Nav cleanup — removed 6 orphaned/broken sidebar entries (`/grns`, `/payments`, `/dispatch`, `/returns`, `/settlements`, `/liquidation`) that had no corresponding routes, and surfaced Costing/Defects/Reports (existing routes) in the B2B group.
+
+### Verified
+- Screenshot: page renders with 7 stat cards, pending callout, sample-validation panel, trend line chart, revenue bar chart, stacked fee chart, worst-first by-style table with the LOSS badge behaviour, notes panel.
+- Export .xlsx confirmed valid: sheets `['Summary','By Style','Notes']`, data row: `['SSK_PROFIT_TEST','Tan',10,2,281.25,2812.5,7200,2500,4387.5,60.94,16.67,'settlement_forward']`.
+- Nav shows new "Profitability" entry under Online Commerce; broken entries removed.
+
+
 
 ## Iteration 14 (2026-02) — Siyaram PO extraction
 **P0 fix: Multi-page Siyaram PO extraction**

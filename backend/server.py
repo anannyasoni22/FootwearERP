@@ -7081,6 +7081,295 @@ async def list_materialised_profitability(
     return docs
 
 
+@api.get("/reports/online-profitability/trend")
+async def online_profitability_trend(
+    request:   Request,
+    platform:  Optional[str] = None,
+    date_from: str = Query(..., description="YYYY-MM-DD (inclusive)"),
+    date_to:   str = Query(..., description="YYYY-MM-DD (inclusive)"),
+    bucket:    Literal["day", "week"] = "day",
+    style_id:  Optional[str] = None,
+):
+    """Per-bucket trend used by the Profitability dashboard's charts.
+
+    Returns for each date bucket:
+      { date, units_packed, units_returned, net_units_sold, cogs,
+        revenue_settled, revenue_pending, gross_profit,
+        fees: { commission, logistics_fwd, logistics_rev, fixed_fee,
+                pick_and_pack, tech_enablement, royalty } }
+
+    Uses online_order_items.packed_on for the item-side buckets and
+    settlement collections' packing_date / delivery_date for the
+    settlement side. Item-file `final_amount` acts as revenue fallback
+    when Phase 3 isn't imported yet — same policy as the main endpoint.
+    """
+    await get_current_user(request)
+    from datetime import date as _date, timedelta as _td
+
+    try:
+        d_from = _date.fromisoformat(date_from)
+        d_to   = _date.fromisoformat(date_to)
+    except ValueError:
+        raise HTTPException(400, "date_from / date_to must be YYYY-MM-DD")
+    if d_from > d_to:
+        raise HTTPException(400, "date_from must be <= date_to")
+
+    # Build the ordered list of bucket keys and their (start, end) inclusive ranges.
+    buckets: List[Dict[str, Any]] = []
+    if bucket == "day":
+        d = d_from
+        while d <= d_to:
+            iso = d.isoformat()
+            buckets.append({"key": iso, "from": iso, "to": iso})
+            d = _date.fromordinal(d.toordinal() + 1)
+    else:  # week: ISO week Mon-Sun
+        d = d_from
+        while d <= d_to:
+            wk_start = d - _td(days=d.weekday())
+            wk_end   = wk_start + _td(days=6)
+            if wk_end > d_to: wk_end = d_to
+            if wk_start < d_from: wk_start = d_from
+            buckets.append({
+                "key":  f"W{wk_start.isocalendar().week:02d} {wk_start.strftime('%b %d')}",
+                "from": wk_start.isoformat(),
+                "to":   wk_end.isoformat(),
+            })
+            d = wk_end + _td(days=1)
+
+    # Base item-side match
+    base_item: Dict[str, Any] = {}
+    if platform: base_item["platform"] = platform.lower()
+    if style_id:
+        try: base_item["style_id"] = ObjectId(style_id)
+        except Exception: base_item["style_id"] = style_id
+
+    fwd_exists = await _collection_exists("settlement_forward")
+    rev_exists = await _collection_exists("settlement_reverse")
+    fwd_un_exists = await _collection_exists("settlement_unsettled_forward")
+    rev_un_exists = await _collection_exists("settlement_unsettled_reverse")
+
+    async def _sum_by(coll: str, fields: List[str], q: Dict[str, Any]) -> float:
+        if not await _collection_exists(coll): return 0.0
+        return await _sum_settlement_fields(coll, fields, q)
+
+    async def _count_units(match: Dict[str, Any]) -> int:
+        pipeline = [
+            {"$match": match},
+            {"$group": {"_id": None, "n": {"$sum": {"$ifNull": ["$qty", 1]}}}},
+        ]
+        agg = await db.online_order_items.aggregate(pipeline).to_list(1)
+        return int(agg[0]["n"]) if agg else 0
+
+    # Fee-column split we surface separately in the stacked bar
+    _FEE_GROUPS = {
+        "commission":       ["commission_amount_incl_gst_postpaid", "commission_amount_incl_gst_prepaid"],
+        "fixed_fee":        ["fixed_fee_postpaid", "fixed_fee_prepaid"],
+        "logistics_fwd":    ["logistics_cost_forward_incl_tax_postpaid", "logistics_cost_forward_incl_tax_prepaid"],
+        "logistics_rev":    ["logistics_cost_reverse_incl_tax_postpaid", "logistics_cost_reverse_incl_tax_prepaid"],
+        "pick_and_pack":    ["pick_and_pack_fees_postpaid", "pick_and_pack_fees_prepaid"],
+        "tech_enablement":  ["tech_enablement_charges_postpaid", "tech_enablement_charges_prepaid"],
+        "royalty":          ["royalty_charges_postpaid", "royalty_charges_prepaid"],
+    }
+
+    result_rows: List[Dict[str, Any]] = []
+    for b in buckets:
+        # Item-side (net units + returned + cogs from BOM)
+        packed_match = {**base_item, "packed_on": {"$gte": b["from"], "$lte": b["to"]}}
+        units_packed   = await _count_units({**packed_match, "was_packed": True})
+        units_returned = await _count_units({**packed_match, "was_returned_to_stock": True})
+        # net_sold pipeline also groups by style_id to compute cogs
+        net_pipeline = [
+            {"$match": {**packed_match, "is_net_sold": True}},
+            {"$group": {"_id": "$style_id", "n": {"$sum": {"$ifNull": ["$qty", 1]}}, "amt": {"$sum": {"$ifNull": ["$final_amount", 0]}}}},
+        ]
+        net_rows = await db.online_order_items.aggregate(net_pipeline).to_list(2000)
+        net_units_sold = sum(int(r.get("n") or 0) for r in net_rows)
+        item_final_amount = sum(float(r.get("amt") or 0) for r in net_rows)
+
+        # COGS via the SAME costing engine
+        style_ids = [r["_id"] for r in net_rows if r.get("_id")]
+        cogs = 0.0
+        if style_ids:
+            style_docs = await db.styles.find({"_id": {"$in": style_ids}}).to_list(len(style_ids))
+            unit_cost_map = {}
+            for s in style_docs:
+                try: unit_cost_map[str(s["_id"])] = float(compute_style_costing(s).get("total_cost") or 0)
+                except Exception: unit_cost_map[str(s["_id"])] = 0.0
+            for r in net_rows:
+                sid = str(r.get("_id"))
+                cogs += unit_cost_map.get(sid, 0.0) * int(r.get("n") or 0)
+
+        # Settlement-side
+        smatch = _build_settlement_match(platform, b["from"], b["to"], style_id)
+        rev_fwd = await _sum_by("settlement_forward", _SETTLED_AMOUNT_FIELDS, smatch) if fwd_exists else 0.0
+        rev_rev = await _sum_by("settlement_reverse", _SETTLED_AMOUNT_FIELDS, smatch) if rev_exists else 0.0
+        pen_fwd = await _sum_by("settlement_unsettled_forward", _PENDING_AMOUNT_FIELDS, smatch) if fwd_un_exists else 0.0
+        pen_rev = await _sum_by("settlement_unsettled_reverse", _PENDING_AMOUNT_FIELDS, smatch) if rev_un_exists else 0.0
+
+        fees_out: Dict[str, float] = {}
+        for grp, fields in _FEE_GROUPS.items():
+            f_fwd = await _sum_by("settlement_forward",           fields, smatch) if fwd_exists else 0.0
+            f_rev = await _sum_by("settlement_reverse",           fields, smatch) if rev_exists else 0.0
+            f_fu  = await _sum_by("settlement_unsettled_forward", fields, smatch) if fwd_un_exists else 0.0
+            f_ru  = await _sum_by("settlement_unsettled_reverse", fields, smatch) if rev_un_exists else 0.0
+            # For logistics_rev we WANT reverse-side positive (that's the point).
+            if grp == "logistics_rev":
+                fees_out[grp] = round(f_rev + f_ru, 2)
+            else:
+                fees_out[grp] = round(f_fwd + f_fu - f_rev - f_ru, 2)
+
+        revenue_settled = rev_fwd - rev_rev
+        # Fallback to item_final_amount if Phase 3 isn't populated
+        phase_3_here = (rev_fwd + rev_rev + pen_fwd + pen_rev) > 0
+        revenue_effective = revenue_settled if phase_3_here else item_final_amount
+        gross_profit = revenue_effective - cogs
+
+        result_rows.append({
+            "date":              b["key"],
+            "from":              b["from"],
+            "to":                b["to"],
+            "units_packed":      units_packed,
+            "units_returned":    units_returned,
+            "net_units_sold":    net_units_sold,
+            "cogs":              round(cogs, 2),
+            "revenue_settled":   round(revenue_settled, 2),
+            "revenue_pending":   round(pen_fwd - pen_rev, 2),
+            "revenue_effective": round(revenue_effective, 2),
+            "gross_profit":      round(gross_profit, 2),
+            "fees":              fees_out,
+            "phase_3_here":      phase_3_here,
+        })
+
+    return {
+        "platform": platform,
+        "bucket":   bucket,
+        "period":   {"from": date_from, "to": date_to},
+        "style_id": style_id,
+        "rows":     result_rows,
+    }
+
+
+@api.get("/reports/online-profitability/export")
+async def online_profitability_export(
+    request:   Request,
+    platform:  Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to:   Optional[str] = None,
+    style_id:  Optional[str] = None,
+):
+    """Download the profitability report as an .xlsx workbook — one
+    summary sheet + one per-style sheet. Uses openpyxl (already
+    installed for packing lists). Same filter contract as the main
+    endpoint; recomputes on the fly (no caching)."""
+    await get_current_user(request)
+    result = await _compute_online_profitability(
+        platform=platform, date_from=date_from, date_to=date_to, style_id=style_id,
+    )
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment, PatternFill
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Summary"
+
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill("solid", fgColor="0F172A")
+    label_font  = Font(bold=True)
+
+    ws["A1"] = "Online Profitability Report"
+    ws["A1"].font = Font(bold=True, size=16)
+    ws.merge_cells("A1:D1")
+
+    meta_rows = [
+        ("Platform",   platform or "(all)"),
+        ("From",       date_from or "(any)"),
+        ("To",         date_to or "(any)"),
+        ("Style filter", style_id or "(none)"),
+        ("Phase 3 available", "Yes" if result.get("phase_3_available") else "No"),
+        ("Revenue source", result.get("revenue_source_used", "")),
+        ("Generated at", now_iso()),
+    ]
+    for i, (k, v) in enumerate(meta_rows, start=3):
+        ws.cell(row=i, column=1, value=k).font = label_font
+        ws.cell(row=i, column=2, value=v)
+
+    # Headline metrics
+    metrics = [
+        ("Net Units Sold",             result.get("net_units_sold")),
+        ("Total Net COGS (₹)",         result.get("total_net_cogs")),
+        ("Revenue Settled (₹)",        result.get("total_revenue_settled")),
+        ("Revenue Pending (₹)",        result.get("total_revenue_pending")),
+        ("Platform Fees (₹)",          result.get("total_platform_fees")),
+        ("Cost of Returns Logistics (₹)", result.get("cost_of_returns_logistics")),
+        ("Gross Profit (₹)",           result.get("gross_profit")),
+        ("Gross Margin (%)",           result.get("gross_margin_pct")),
+    ]
+    start_row = 3 + len(meta_rows) + 2
+    ws.cell(row=start_row, column=1, value="Metric").font = header_font
+    ws.cell(row=start_row, column=1).fill = header_fill
+    ws.cell(row=start_row, column=2, value="Value").font = header_font
+    ws.cell(row=start_row, column=2).fill = header_fill
+    for i, (k, v) in enumerate(metrics, start=start_row + 1):
+        ws.cell(row=i, column=1, value=k).font = label_font
+        ws.cell(row=i, column=2, value=v)
+
+    ws.column_dimensions["A"].width = 32
+    ws.column_dimensions["B"].width = 22
+
+    # Per-style breakdown sheet
+    ws2 = wb.create_sheet("By Style")
+    headers = [
+        "Style Code", "Color", "Units Sold", "Returned Units",
+        "Unit COGS (₹)", "Total COGS (₹)",
+        "Revenue Settled (₹)", "Platform Fees (₹)",
+        "Profit (₹)", "Margin (%)", "Return Rate (%)", "Revenue Source",
+    ]
+    for c, h in enumerate(headers, start=1):
+        cell = ws2.cell(row=1, column=c, value=h)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center")
+    # Sort worst-profit-first
+    rows = sorted(result.get("by_style") or [], key=lambda r: r.get("profit", 0))
+    for ri, r in enumerate(rows, start=2):
+        ws2.cell(row=ri, column=1,  value=r.get("style_code"))
+        ws2.cell(row=ri, column=2,  value=r.get("color"))
+        ws2.cell(row=ri, column=3,  value=r.get("units_sold"))
+        ws2.cell(row=ri, column=4,  value=r.get("returned_units"))
+        ws2.cell(row=ri, column=5,  value=r.get("unit_cogs"))
+        ws2.cell(row=ri, column=6,  value=r.get("cogs"))
+        ws2.cell(row=ri, column=7,  value=r.get("revenue_settled"))
+        ws2.cell(row=ri, column=8,  value=r.get("platform_fees"))
+        ws2.cell(row=ri, column=9,  value=r.get("profit"))
+        ws2.cell(row=ri, column=10, value=r.get("margin_pct"))
+        ws2.cell(row=ri, column=11, value=r.get("return_rate_pct"))
+        ws2.cell(row=ri, column=12, value=r.get("revenue_source"))
+    for c in range(1, 13):
+        ws2.column_dimensions[chr(64 + c)].width = 16
+
+    # Notes sheet
+    ws3 = wb.create_sheet("Notes")
+    ws3.cell(row=1, column=1, value="Interpretation notes").font = Font(bold=True, size=13)
+    for i, n in enumerate(result.get("notes") or [], start=3):
+        ws3.cell(row=i, column=1, value=n).alignment = Alignment(wrap_text=True, vertical="top")
+    ws3.column_dimensions["A"].width = 120
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    fname_bits = ["profitability"]
+    if platform:  fname_bits.append(platform)
+    if date_from: fname_bits.append(date_from)
+    if date_to:   fname_bits.append(date_to)
+    filename = "_".join(fname_bits) + ".xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 
 
 
