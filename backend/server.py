@@ -70,32 +70,139 @@ else:
 async def upload_image(file: UploadFile = File(...), request: Request = None):
     u = await get_current_user(request)
     require_roles("admin", "manager")(u)
-    
-    ext = file.filename.split('.')[-1].lower() if '.' in file.filename else 'png'
+
+    ext = file.filename.split('.')[-1].lower() if '.' in file.filename else ''
     if ext not in ['jpg', 'jpeg', 'png', 'webp', 'gif']:
         raise HTTPException(400, "Invalid image format")
-        
-    filename = f"{uuid.uuid4().hex}.{ext}"
+
+    # ── Read once, enforce size cap BEFORE decoding to keep memory bounded
+    MAX_UPLOAD_BYTES = 8 * 1024 * 1024   # 8 MB — server-side limit
     content = await file.read()
-    
-    if s3_client:
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=f"images/{filename}",
-            Body=content,
-            ContentType=file.content_type
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            413,
+            f"Image too large ({len(content) // (1024*1024)} MB). Max allowed is 8 MB."
         )
-        if S3_ENDPOINT:
-            url = f"{S3_ENDPOINT.rstrip('/')}/{S3_BUCKET}/images/{filename}"
-        else:
-            url = f"https://{S3_BUCKET}.s3.{S3_REGION}.amazonaws.com/images/{filename}"
-        return {"url": url}
-    else:
-        filepath = os.path.join("uploads", filename)
-        with open(filepath, "wb") as f:
-            f.write(content)
-        base = str(request.base_url).rstrip('/')
-        return {"url": f"{base}/uploads/{filename}"}
+
+    # ── Verify it's really an image (spoofed extension → PIL will raise)
+    from PIL import Image, ImageOps, UnidentifiedImageError
+    try:
+        img = Image.open(BytesIO(content))
+        img.verify()   # header check; must reopen for real decode
+        img = Image.open(BytesIO(content))
+    except (UnidentifiedImageError, Exception) as e:
+        raise HTTPException(400, f"File is not a valid image: {e}")
+
+    # ── Auto-orient by EXIF (phone photos often carry rotation flag)
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception:
+        pass   # non-fatal if EXIF missing / corrupt
+
+    # ── Convert to RGB (JPEG can't hold alpha) — flatten PNGs / RGBA over white
+    if img.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        rgba = img.convert("RGBA")
+        bg.paste(rgba, mask=rgba.split()[-1] if rgba.mode == "RGBA" else None)
+        img = bg
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+
+    orig_w, orig_h = img.size
+
+    def _thumb(source_img, max_dim: int):
+        """Return a copy of source_img scaled so that max(w,h) == max_dim.
+        Never upscales — if the source is already smaller, returns a copy as-is."""
+        w, h = source_img.size
+        if max(w, h) <= max_dim:
+            return source_img.copy()
+        # Image.thumbnail scales in-place preserving aspect ratio
+        c = source_img.copy()
+        c.thumbnail((max_dim, max_dim), Image.LANCZOS)
+        return c
+
+    variants = [
+        ("original.jpg",  _thumb(img, 1600), 85),
+        ("display.jpg",   _thumb(img, 600),  82),
+        ("thumb.jpg",     _thumb(img, 150),  80),
+    ]
+
+    # Encode all three to JPEG (strips EXIF/metadata by default because we
+    # don't pass an `exif=` parameter). optimize=True shaves a few % off.
+    encoded: Dict[str, bytes] = {}
+    for name, variant_img, quality in variants:
+        buf = BytesIO()
+        variant_img.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
+        encoded[name] = buf.getvalue()
+
+    key = uuid.uuid4().hex
+
+    if s3_client:
+        for name, data in encoded.items():
+            s3_client.put_object(
+                Bucket=S3_BUCKET,
+                Key=f"images/{key}/{name}",
+                Body=data,
+                ContentType="image/jpeg",
+            )
+
+        def _s3_url(name: str) -> str:
+            if S3_ENDPOINT:
+                return f"{S3_ENDPOINT.rstrip('/')}/{S3_BUCKET}/images/{key}/{name}"
+            return f"https://{S3_BUCKET}.s3.{S3_REGION}.amazonaws.com/images/{key}/{name}"
+
+        return {
+            "url":           _s3_url("original.jpg"),   # kept for back-compat
+            "original_url":  _s3_url("original.jpg"),
+            "display_url":   _s3_url("display.jpg"),
+            "thumbnail_url": _s3_url("thumb.jpg"),
+            "width":         orig_w,
+            "height":        orig_h,
+        }
+
+    # ── Local storage: images/{uuid}/original.jpg etc.
+    folder = os.path.join("uploads", "images", key)
+    os.makedirs(folder, exist_ok=True)
+    for name, data in encoded.items():
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(data)
+
+    base = str(request.base_url).rstrip('/')
+    prefix = f"{base}/uploads/images/{key}"
+    return {
+        "url":           f"{prefix}/original.jpg",   # kept for back-compat
+        "original_url":  f"{prefix}/original.jpg",
+        "display_url":   f"{prefix}/display.jpg",
+        "thumbnail_url": f"{prefix}/thumb.jpg",
+        "width":         orig_w,
+        "height":        orig_h,
+    }
+
+
+def resolve_local_upload_path(url: str) -> Optional[str]:
+    """If `url` is a URL previously returned by /api/upload/image AND points
+    to this server's local `/uploads/...` tree, return the filesystem path.
+    Otherwise (S3 URL, external URL, garbage, empty) return None.
+
+    Used by PDF generators to read local images directly instead of making
+    an HTTP round-trip back to themselves (which deadlocks under a single-
+    worker uvicorn and doubles latency even when it doesn't).
+    """
+    if not url or not isinstance(url, str):
+        return None
+    # Match "/uploads/..." — accept both bare paths and absolute URLs
+    marker = "/uploads/"
+    idx = url.find(marker)
+    if idx < 0:
+        return None
+    rel = url[idx + len(marker):].split("?", 1)[0].split("#", 1)[0]
+    if not rel:
+        return None
+    # Prevent path-traversal — reject any "../" segment or absolute path
+    if ".." in rel.split("/") or rel.startswith("/"):
+        return None
+    fs_path = os.path.join("uploads", rel)
+    return fs_path if os.path.isfile(fs_path) else None
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")

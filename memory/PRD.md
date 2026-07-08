@@ -103,6 +103,23 @@ Build a comprehensive local/cloud B2B footwear manufacturing ERP. Costing calcul
 - Seeded 1 style w/ BOM (unit COGS ₹281.25), 10 net-sold + 2 returned `online_order_items`, 10 fwd + 2 rev settlement rows. Endpoint returns: sold=10, cogs=2812.5, revenue_settled=7200, platform_fees=2500, cost_of_returns_logistics=80, gross_profit=4387.5, gross_margin_pct=60.94%, by_style[0].return_rate_pct=16.67%. `phase_3_available=true`, `revenue_source_used=settlement_forward - settlement_reverse`, sample validation reported.
 - Manual rebuild endpoint materialised 3 daily + 1 aggregate snapshot; `online_profitability_daily` unique index prevents duplicates.
 
+## Iteration 17 (2026-01) — Image Upload Pipeline
+Rebuilt `POST /api/upload/image` end-to-end using Pillow.
+- **Security & validation**: 8 MB server-side cap (HTTP 413), extension allow-list + `PIL.Image.verify()` (rejects spoofed extensions like `.jpg` masquerading over garbage bytes), auto-orient via `ImageOps.exif_transpose` (respects phone-camera EXIF Orientation flags), EXIF stripped from all re-encoded outputs.
+- **Three variants generated on every upload**, all re-encoded as JPEG (progressive, `optimize=True`), never upscaling:
+  - `original.jpg` — max 1600 px, quality 85
+  - `display.jpg` — max 600 px, quality 82
+  - `thumbnail.jpg` — max 150 px, quality 80
+- **Storage layout**: local → `uploads/images/{uuid}/{original,display,thumb}.jpg`; S3 → `images/{uuid}/{name}` mirror.
+- **Response shape**: `{url, original_url, display_url, thumbnail_url, width, height}` — `url` retained as alias for `original_url` so existing callers (`Styles.jsx`) don't break.
+- **New helper `resolve_local_upload_path(url) -> str | None`** — maps a local upload URL back to a filesystem path (with path-traversal defence), returns `None` for S3/external/garbage. Enables PDF generators to read files directly, no self-HTTP round-trip.
+
+### Verified
+- 6.5 MB EXIF-6 landscape photo → all three variants come out portrait, dims 1143×1600 / 429×600 / 107×150, sizes 266 / 3.5 / 1.0 KB, EXIF stripped on all.
+- 9 MB blob → HTTP 413 with "Image too large" detail. Text file renamed `.jpg` → HTTP 400 "not a valid image".
+- Resolver test matrix: local URL (both http and https) → path, S3/external URLs → None, `../` traversal → None, non-existent files → None, bare `/uploads/…` → path.
+
+
 ## Iteration 16 (2026-01) — Visual Insights Report (Profitability UI)
 - New page **`/online-profitability`** (`OnlineProfitability.jsx`) mounted in the "Online Commerce" nav group.
   - Filters: platform / date_from / date_to / style / bucket (day|week), Apply button.
