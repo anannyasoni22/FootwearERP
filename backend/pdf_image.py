@@ -114,6 +114,7 @@ def _fetch_bytes(url: str) -> Optional[bytes]:
     # Local /uploads/ URL — read the file straight off disk.  This is the fast
     # path Phase 1 built resolve_local_upload_path() specifically to enable —
     # no self-HTTP round-trip that would deadlock a single-worker uvicorn.
+    # Works for absolute AND relative shapes ("/api/uploads/..." or "http://…/api/uploads/...").
     try:
         # Late import to avoid a circular dep at module-load time.
         from server import resolve_local_upload_path
@@ -125,6 +126,12 @@ def _fetch_bytes(url: str) -> Optional[bytes]:
             return data
     except Exception as e:
         log.warning("Local upload read failed for %s: %s", url, e)
+
+    # If we got here with a relative URL (no scheme), we can't fetch it via
+    # requests.  Bail — the caller falls through to the next candidate.
+    if not url.startswith(("http://", "https://")):
+        log.warning("Relative image URL %s couldn't be resolved locally.", url)
+        return None
 
     # External URL (S3, OneDrive, CDN, …).  Short timeout so one dead link
     # doesn't wedge PDF generation for an entire batch.

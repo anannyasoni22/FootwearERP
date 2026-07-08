@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Upload, X, Loader2 } from "lucide-react";
 import { http } from "../lib/api";
 
@@ -198,6 +198,9 @@ export default function ImageUploader({
 /**
  * Compact thumbnail component for table rows / BOM lists / picker menus.
  * Falls back gracefully: display_url → thumbnail_url → 👟 placeholder.
+ *
+ * `clickable`: when true, clicking the thumbnail opens a lightbox modal
+ * showing the full-size display_url with backdrop dismissal (ESC key + click).
  */
 export function ImageThumb({
   image,
@@ -205,14 +208,26 @@ export function ImageThumb({
   alt = "",
   className = "",
   testId,
+  clickable = false,
 }) {
   const [broken, setBroken] = useState(false);
+  const [open, setOpen] = useState(false);
+
   const asObj =
     typeof image === "string"
       ? { url: image, thumbnail_url: image, display_url: image }
       : image || {};
-  const src =
-    asObj.thumbnail_url || asObj.display_url || asObj.url || "";
+  const src = asObj.thumbnail_url || asObj.display_url || asObj.url || "";
+  const lightboxSrc =
+    asObj.display_url || asObj.url || asObj.thumbnail_url || "";
+
+  // ESC to close
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (e) => e.key === "Escape" && setOpen(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
 
   if (!src || broken) {
     return (
@@ -226,16 +241,72 @@ export function ImageThumb({
       </div>
     );
   }
-  return (
+
+  const imgEl = (
     <img
       src={src}
       alt={alt}
       loading="lazy"
       onError={() => setBroken(true)}
-      className={`object-cover border border-slate-200 ${className}`}
+      className={`object-cover border border-slate-200 ${className} ${
+        clickable ? "cursor-zoom-in hover:opacity-80 transition-opacity" : ""
+      }`}
       style={{ width: size, height: size }}
       data-testid={testId}
+      onClick={clickable ? () => setOpen(true) : undefined}
     />
+  );
+
+  if (!clickable || !open) return imgEl;
+
+  return (
+    <>
+      {imgEl}
+      {/* Lightbox modal */}
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="fixed inset-0 z-[200] bg-black/85 flex items-center justify-center p-6 cursor-zoom-out"
+        onClick={() => setOpen(false)}
+        data-testid={`${testId || "image-thumb"}-lightbox`}
+      >
+        <div
+          className="relative max-w-[90vw] max-h-[90vh] bg-white shadow-2xl"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            className="absolute -top-3 -right-3 bg-white border-2 border-slate-900 w-8 h-8 grid place-items-center hover:bg-red-50 hover:border-red-600 transition-colors"
+            data-testid={`${testId || "image-thumb"}-lightbox-close`}
+            aria-label="Close"
+          >
+            <X className="w-4 h-4" />
+          </button>
+          <img
+            src={lightboxSrc}
+            alt={alt}
+            className="max-w-[90vw] max-h-[90vh] object-contain block"
+            onError={(e) => {
+              // Prefer display_url; fall back to url; then to thumbnail_url
+              const chain = [asObj.display_url, asObj.url, asObj.thumbnail_url].filter(
+                Boolean
+              );
+              const nextIdx =
+                chain.indexOf(e.currentTarget.src.replace(/\?.*$/, "")) + 1;
+              if (nextIdx < chain.length) {
+                e.currentTarget.src = chain[nextIdx];
+              }
+            }}
+          />
+          {alt && (
+            <div className="absolute bottom-0 left-0 right-0 bg-black/70 text-white text-xs px-3 py-2 font-mono tracking-wide">
+              {alt}
+            </div>
+          )}
+        </div>
+      </div>
+    </>
   );
 }
 

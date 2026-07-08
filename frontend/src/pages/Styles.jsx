@@ -862,7 +862,8 @@ export default function Styles() {
                                   url: material?.image_url || "",
                                 }}
                                 size={32}
-                                alt={b.material_name}
+                                alt={`${b.material_code} — ${b.material_name}`}
+                                clickable
                                 testId={`bom-thumb-${i}`}
                               />
                               <div>

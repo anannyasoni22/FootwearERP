@@ -215,8 +215,9 @@ export default function Materials() {
                           url: m.image_url,
                         }}
                         size={36}
-                        alt={m.name}
+                        alt={`${m.code} — ${m.name}`}
                         className="rounded"
+                        clickable
                         testId={`material-thumb-${m.code}`}
                       />
                     </td>

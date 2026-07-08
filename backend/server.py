@@ -50,7 +50,11 @@ api = APIRouter(prefix="/api")
 
 # ---------- Object Storage / Local Uploads ----------
 os.makedirs("uploads", exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+# Mounted BOTH paths so:
+#   • /api/uploads/... — reachable through the K8s ingress (which sends /api → :8001)
+#   • /uploads/...     — kept for local dev / direct-hit and for the resolver helper
+app.mount("/api/uploads", StaticFiles(directory="uploads"), name="api_uploads")
+app.mount("/uploads",     StaticFiles(directory="uploads"), name="uploads")
 
 S3_BUCKET = os.environ.get("S3_BUCKET", "")
 S3_REGION = os.environ.get("S3_REGION", "us-east-1")
@@ -167,8 +171,11 @@ async def upload_image(file: UploadFile = File(...), request: Request = None):
         with open(os.path.join(folder, name), "wb") as f:
             f.write(data)
 
-    base = str(request.base_url).rstrip('/')
-    prefix = f"{base}/uploads/images/{key}"
+    # Persist RELATIVE URLs (no scheme, no host) so the same upload keeps
+    # working when the preview hostname rotates — the browser resolves them
+    # against whatever origin it's currently viewing the app under. This
+    # was the root cause of the "image never appears" bug filed earlier.
+    prefix = f"/api/uploads/images/{key}"
     return {
         "url":           f"{prefix}/original.jpg",   # kept for back-compat
         "original_url":  f"{prefix}/original.jpg",
@@ -190,12 +197,16 @@ def resolve_local_upload_path(url: str) -> Optional[str]:
     """
     if not url or not isinstance(url, str):
         return None
-    # Match "/uploads/..." — accept both bare paths and absolute URLs
-    marker = "/uploads/"
-    idx = url.find(marker)
-    if idx < 0:
+    # Accept BOTH the ingress-friendly "/api/uploads/..." (post-Iteration-21)
+    # AND the legacy "/uploads/..." form (older uploads before the ingress
+    # fix) — try the newer marker first because it's a longer substring.
+    for marker in ("/api/uploads/", "/uploads/"):
+        idx = url.find(marker)
+        if idx >= 0:
+            rel = url[idx + len(marker):].split("?", 1)[0].split("#", 1)[0]
+            break
+    else:
         return None
-    rel = url[idx + len(marker):].split("?", 1)[0].split("#", 1)[0]
     if not rel:
         return None
     # Prevent path-traversal — reject any "../" segment or absolute path
@@ -12626,6 +12637,41 @@ async def on_startup():
         )
     except Exception as e:
         log.warning(f"Could not create online_profitability_daily index: {e}")
+
+    # ── One-time URL rewrites for image URLs that predate the current shape.
+    # (1) legacy "/uploads/..." → "/api/uploads/..." so K8s ingress routes them
+    # (2) stale absolute "http(s)://<old-preview-host>/api/uploads/..." → relative "/api/uploads/..."
+    # Both idempotent — only touches docs that still carry the older shape.
+    try:
+        import re as _re
+        for coll, fields in (
+            ("styles",    ["image_url", "image_display_url", "image_thumbnail_url"]),
+            ("materials", ["image_url", "image_display_url", "image_thumbnail_url"]),
+        ):
+            for fld in fields:
+                # (1) legacy /uploads/ → /api/uploads/
+                q1 = {fld: {"$regex": r"^https?://[^/]+/uploads/(?!.*api/uploads)"}}
+                async for d in db[coll].find(q1, {fld: 1}):
+                    v = d.get(fld) or ""
+                    if "/api/uploads/" in v: continue
+                    await db[coll].update_one(
+                        {"_id": d["_id"]},
+                        {"$set": {fld: v.replace("/uploads/", "/api/uploads/", 1)}},
+                    )
+
+                # (2) absolute /api/uploads/ → relative /api/uploads/
+                q2 = {fld: {"$regex": r"^https?://[^/]+/api/uploads/"}}
+                cnt = 0
+                async for d in db[coll].find(q2, {fld: 1}):
+                    v = d.get(fld) or ""
+                    new_v = _re.sub(r"^https?://[^/]+", "", v)
+                    await db[coll].update_one({"_id": d["_id"]}, {"$set": {fld: new_v}})
+                    cnt += 1
+                if cnt:
+                    log.info(f"Migration: stripped hostname from {cnt} {coll}.{fld} values.")
+    except Exception as e:
+        log.warning(f"URL-rewrite migration failed (non-fatal): {e}")
+
     log.info("Startup complete; admin seeded.")
 
 @app.on_event("shutdown")

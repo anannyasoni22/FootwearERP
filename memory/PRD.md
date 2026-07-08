@@ -178,6 +178,29 @@ The reported defect: Production Cards printed "No Image" for every style, becaus
   4. **all-broken URLs** — `embedded_image=False`, 4.5 KB, gracefully fell through to placeholder, no exception thrown
 - The core reported bug — "photos never print on Production Cards" — is fixed.
 
+## Iteration 21 (2026-01) — Cross-domain image URL fix + Materials lightbox
+Two reported bugs — resolved together because they share the same root data (stale image URLs):
+
+### Bug #1 — "uploaded photos never appear, only placeholder shows"
+Root cause: uploads persisted **absolute** URLs baked in with the preview hostname at upload time (`http://old-hostname/uploads/...`). When the preview host rotated / the K8s ingress routed only `/api/*` to backend, those URLs became unreachable from the browser.
+
+Fixes:
+- **Mounted `/api/uploads` alongside `/uploads`** so uploads route through the ingress (`/api/*` → backend :8001).
+- **Persist RELATIVE URLs** — new uploads store `/api/uploads/images/{uuid}/{variant}.jpg` (no scheme, no host) so they survive any hostname change and always resolve against the current origin.
+- **Startup migration** (idempotent) — rewrites legacy `/uploads/...` → `/api/uploads/...` and strips any stale absolute hostnames from `/api/uploads/...` URLs already in `styles` + `materials` collections.
+- `resolve_local_upload_path()` updated to accept both `/api/uploads/` and legacy `/uploads/` markers.
+- `pdf_image._fetch_bytes()` teaches PDFs to read relative URLs via `resolve_local_upload_path` (no HTTP fetch attempt on relative URLs — was returning None with a warning).
+
+### Bug #2 — "material thumbnails should be clickable to see the actual photo"
+- **`ImageThumb` gained a `clickable` prop**. When true: thumbnail becomes zoom-in cursor, click opens a full-screen lightbox modal (backdrop dismissal, `X` button top-right, ESC key close), displays the `display_url` variant (600 px — perfect for on-screen preview, not the 1600 px original) with the material's `code — name` in the caption footer, and error-falls-through if that variant fails.
+- Applied to: **Materials.jsx** table thumbnails, **Styles.jsx** BOM-row thumbnails (identifying the right fabric during BOM entry).
+
+### Verified
+- Screenshot: Materials table now shows the real tan-sandal thumbnail in the row for material `45r` (was placeholder). Clicking it opens the lightbox modal at full size with the sandal photo, caption "45r — gdfg", close button, ESC/backdrop dismissal all working.
+- DB check: legacy row `ZFLWWWFLTM71` migrated from `http://footwear-ops.cluster-12.preview.emergentcf.cloud/api/uploads/...` → relative `/api/uploads/...`.
+- Ingress test: `/api/uploads/images/{uuid}/display.jpg` returns HTTP 200 with the image bytes; the legacy `/uploads/...` path also still works for direct-hit compatibility.
+
+
 
 
 
