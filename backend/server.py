@@ -1796,6 +1796,90 @@ async def get_style_lifecycle(style_id: str, request: Request):
     return stringify(doc)
 
 
+@api.post("/styles/{sid}/pipeline")
+async def add_style_to_online_pipeline(sid: str, request: Request):
+    """Opt a style INTO the Online Style Pipeline.
+
+    Creates a `draft` lifecycle doc if none exists yet. Idempotent — calling
+    twice on the same style is a no-op after the first success. This is the
+    only path that puts a style in the pipeline; nothing auto-materialises
+    a lifecycle doc anymore.
+    """
+    u = await get_current_user(request); require_roles("admin", "manager")(u)
+    try:
+        oid = ObjectId(sid)
+    except Exception:
+        raise HTTPException(400, "Invalid style id")
+    style = await db.styles.find_one({"_id": oid})
+    if not style:
+        raise HTTPException(404, "Style not found")
+
+    existing = await db.style_lifecycle.find_one({"style_id": sid})
+    if existing:
+        return {"ok": True, "already_in_pipeline": True, "lifecycle": stringify(existing)}
+
+    doc = _default_lifecycle(sid, style["code"])
+    res = await db.style_lifecycle.insert_one(doc)
+    doc = await db.style_lifecycle.find_one({"_id": res.inserted_id})
+    await log_activity(
+        "ADD_TO_PIPELINE", "style_lifecycle",
+        f"Added style {style['code']} to Online Style Pipeline.",
+        u["email"],
+    )
+    return {"ok": True, "already_in_pipeline": False, "lifecycle": stringify(doc)}
+
+
+@api.delete("/styles/{sid}/pipeline")
+async def remove_style_from_online_pipeline(sid: str, request: Request):
+    """Opt a style OUT of the Online Style Pipeline — deletes its lifecycle doc.
+    The style itself is untouched (its B2B / catalogue rows are unaffected).
+    """
+    u = await get_current_user(request); require_roles("admin", "manager")(u)
+    lc = await db.style_lifecycle.find_one({"style_id": sid})
+    if not lc:
+        return {"ok": True, "was_in_pipeline": False}
+    style = await db.styles.find_one({"_id": ObjectId(sid)})
+    style_code = (style or {}).get("code", sid)
+    await db.style_lifecycle.delete_one({"style_id": sid})
+    await log_activity(
+        "REMOVE_FROM_PIPELINE", "style_lifecycle",
+        f"Removed style {style_code} from Online Style Pipeline.",
+        u["email"],
+    )
+    return {"ok": True, "was_in_pipeline": True}
+
+
+@api.get("/styles/not-in-pipeline")
+async def list_styles_not_in_pipeline(request: Request, search: Optional[str] = None):
+    """Return every style that does NOT yet have a lifecycle doc — feeds the
+    'Add Style to Pipeline' picker on the Online Style Pipeline page.
+    """
+    await get_current_user(request)
+    q: dict = {}
+    if search:
+        rx = {"$regex": re.escape(search), "$options": "i"}
+        q["$or"] = [{"code": rx}, {"name": rx}]
+    styles = await db.styles.find(q).sort("code", 1).to_list(5000)
+    ids_in_pipeline = {
+        d["style_id"]
+        for d in await db.style_lifecycle.find({}, {"style_id": 1}).to_list(20000)
+    }
+    out = []
+    for s in styles:
+        sid = str(s["_id"])
+        if sid in ids_in_pipeline:
+            continue
+        out.append({
+            "id":                   sid,
+            "code":                 s.get("code"),
+            "name":                 s.get("name", ""),
+            "image_url":            s.get("image_url", ""),
+            "image_display_url":    s.get("image_display_url", ""),
+            "image_thumbnail_url":  s.get("image_thumbnail_url", ""),
+        })
+    return out
+
+
 @api.put("/style-lifecycle/{style_id}")
 async def upsert_style_lifecycle(style_id: str, payload: StyleLifecycleUpsert, request: Request):
     """Upsert lifecycle fields (mrp, sale_channels, planned_*, sole info, links, etc.).
@@ -1921,12 +2005,16 @@ async def list_online_styles(
     styles = await db.styles.find(style_query).sort("code", 1).to_list(5000)
     style_ids_str = [str(s["_id"]) for s in styles]
 
-    # Fetch all existing lifecycles for these styles
+    # Fetch ONLY styles that have a persisted lifecycle doc — pipeline is opt-in.
+    # A style must be explicitly added via POST /styles/{sid}/pipeline before
+    # it shows up here. This was previously auto-materialising `draft` docs
+    # for every style, which flooded the pipeline with junk.
     lifecycles = await db.style_lifecycle.find({"style_id": {"$in": style_ids_str}}).to_list(5000)
     lc_by_id = {l["style_id"]: l for l in lifecycles}
+    style_ids_in_pipeline = set(lc_by_id.keys())
 
     # Fetch all sku_map rows for these styles (denormalised into the response for display)
-    mappings = await db.sku_map.find({"style_id": {"$in": style_ids_str}}).to_list(20000)
+    mappings = await db.sku_map.find({"style_id": {"$in": list(style_ids_in_pipeline)}}).to_list(20000)
     maps_by_style: dict = {}
     for m in mappings:
         maps_by_style.setdefault(m["style_id"], []).append({
@@ -1940,7 +2028,9 @@ async def list_online_styles(
     out = []
     for s in styles:
         sid = str(s["_id"])
-        lc = lc_by_id.get(sid) or _default_lifecycle(sid, s["code"])
+        if sid not in style_ids_in_pipeline:
+            continue    # not opted-in — hide from pipeline
+        lc = lc_by_id[sid]
         # Apply filters on the lifecycle side
         if online_status and lc.get("online_status") != online_status:
             continue
@@ -7696,12 +7786,17 @@ async def _update_unmatched_jobs_for_sku_mapping(mapping_id: str, mapping_doc: d
 async def validate_po_styles(payload: POIn):
     """Validate and normalise style codes on a PO payload.
 
-    Pass 1 — exact case-insensitive match against styles.code (unchanged behaviour).
-    Pass 2 — for any line item still unresolved, try the sku_map cross-reference using
-             (client_name, external_sku). If resolved, the line item's style_code is
-             replaced with the internal code; no auto-create placeholder is created.
-    Pass 3 — codes that are still unresolved after both passes are auto-created as
-             placeholder inactive styles (original behaviour, preserved for backward compat).
+    Pass 1 — exact case-insensitive match against styles.code.
+    Pass 2 — for any line item still unresolved, try the sku_map cross-reference
+             using (client_name, external_sku). If resolved, the line item's
+             style_code is replaced with the internal SSK code and any
+             color/size translations from the mapping are applied.
+    Pass 3 — NO MORE AUTO-CREATE. Codes still unresolved after passes 1+2
+             cause an HTTP 422 with a structured `unresolved_line_items` list
+             so the frontend can prompt the user to either map the external
+             code to an internal SSK style or explicitly create a new one.
+             This prevents the flood of "Auto-created Style …" ghosts that
+             appeared in Styles/Pipeline every time a PO was uploaded.
     """
     all_styles = await db.styles.find({}, {"code": 1}).to_list(10000)
     existing_codes_upper = {s["code"].strip().upper(): s["code"] for s in all_styles}
@@ -7709,14 +7804,19 @@ async def validate_po_styles(payload: POIn):
     # Pass 1 — exact match
     unresolved = []          # (index, original external code)
     for i, li in enumerate(payload.line_items):
-        ext_code = li.style_code.strip()
+        ext_code = (li.style_code or "").strip()
+        if not ext_code:
+            raise HTTPException(422, {
+                "message": f"Line item #{i+1} has no style_code.",
+                "unresolved_line_items": [],
+            })
         if ext_code.upper() in existing_codes_upper:
             li.style_code = existing_codes_upper[ext_code.upper()]   # normalise casing
         else:
             unresolved.append((i, ext_code))
 
     # Pass 2 — resolve_style() sku_map lookup
-    still_missing = []
+    still_missing = []       # list of {"index": int, "external_code": str, "color": ..., "size": ...}
     for i, ext_code in unresolved:
         li_obj = payload.line_items[i]
         result = await resolve_style(
@@ -7728,53 +7828,54 @@ async def validate_po_styles(payload: POIn):
         )
         if result["matched"] and result["match_via"] == "sku_map":
             payload.line_items[i].style_code = result["style_code"]
-            # translate color/size in-place if the mapping provided translations
             if result["color"] and result["color"] != (li_obj.color or ""):
                 payload.line_items[i].color = result["color"]
             if result["size"] and result["size"] != str(li_obj.size or ""):
                 payload.line_items[i].size = result["size"]
-            # stash resolution metadata for create_po() to pick up
             payload.line_items[i].__dict__["_sku_map_meta"] = {
                 "mapped_from_sku": result["mapped_from_sku"],
                 "mapping_id":      result["mapping_id"],
             }
         elif result["matched"] and result["match_via"] == "style_code":
-            # resolve_style fell back to a direct styles.code match — treat as matched,
-            # no auto-create needed, but also no sku_map metadata.
             payload.line_items[i].style_code = result["style_code"]
         else:
-            still_missing.append(ext_code)
-
-    # Pass 3 — auto-create placeholder styles for anything still unresolved
-    if still_missing:
-        new_styles = []
-        now = now_iso()
-        for code in set(still_missing):
-            new_styles.append({
-                "code": code,
-                "name": f"Auto-created Style {code}",
-                "category": "Footwear",
-                "image_url": "",
-                "description": "Auto-created from PO upload",
-                "base_size": "7",
-                "bom": [],
-                "labor": [
-                    {"name": "Cutting", "rate": 6},
-                    {"name": "Fitting", "rate": 12},
-                    {"name": "Pasting", "rate": 8},
-                    {"name": "Finishing", "rate": 6},
-                    {"name": "Packing", "rate": 3}
-                ],
-                "overhead_pct": 8,
-                "packing_cost": 12,
-                "margin_pct": 25,
-                "gst_pct": 5,
-                "status": "inactive",
-                "created_at": now,
-                "updated_at": now
+            still_missing.append({
+                "line_index":    i,
+                "external_code": ext_code,
+                "description":   li_obj.description or "",
+                "color":         li_obj.color or "",
+                "size":          str(li_obj.size or ""),
+                "quantity":      li_obj.quantity,
             })
-        if new_styles:
-            await db.styles.insert_many(new_styles)
+
+    # Pass 3 — refuse the PO if anything is still unresolved. The FE surfaces
+    # this to the user with a mapping/create prompt (see POs.jsx handleSubmit).
+    if still_missing:
+        raise HTTPException(422, {
+            "message": (
+                f"{len(still_missing)} line item(s) reference style codes that "
+                f"don't exist in our catalogue. Map each external code to an "
+                f"existing SSK style (or create the styles first), then re-submit."
+            ),
+            "unresolved_line_items": still_missing,
+            "client_name":           payload.client_name,
+        })
+
+@api.post("/pos/validate-styles")
+async def validate_po_styles_endpoint(payload: POIn, request: Request):
+    """Dry-run of validate_po_styles — returns { ok: true } if every line
+    item resolves via (styles.code | sku_map). Returns HTTP 422 with the
+    same `unresolved_line_items` shape as POST /pos so the FE can render
+    the mapping/create prompt without actually saving a PO.
+
+    The frontend calls this on the "Save PO" flow before hitting POST /pos,
+    so we surface the mapping requirement inline instead of only via a
+    failed submit.
+    """
+    await get_current_user(request)
+    await validate_po_styles(payload)   # raises 422 on unresolved
+    return {"ok": True, "line_count": len(payload.line_items)}
+
 
 @api.post("/pos")
 async def create_po(payload: POIn, request: Request):

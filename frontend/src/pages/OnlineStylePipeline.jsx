@@ -547,12 +547,25 @@ export default function OnlineStylePipeline() {
         testId="online-pipeline-header"
         action={
           <div className="flex gap-2">
-            <BtnSecondary onClick={load}>
+            <BtnSecondary onClick={load} data-testid="pipeline-refresh-btn">
               <span className="flex items-center gap-1.5"><RefreshCw className="w-4 h-4" /> Refresh</span>
             </BtnSecondary>
+            <BtnPrimary
+              onClick={() => setShowAddPicker(true)}
+              data-testid="pipeline-add-style-btn"
+            >
+              <span className="flex items-center gap-1.5"><Plus className="w-4 h-4" /> Add Style</span>
+            </BtnPrimary>
           </div>
         }
       />
+
+      {showAddPicker && (
+        <AddStyleToPipelineDrawer
+          onClose={() => setShowAddPicker(false)}
+          onAdded={() => { setShowAddPicker(false); load(); }}
+        />
+      )}
 
       {/* Stage counts strip */}
       <div className="px-4 sm:px-8 py-4 grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-2">
