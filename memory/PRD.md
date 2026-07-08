@@ -119,6 +119,26 @@ Rebuilt `POST /api/upload/image` end-to-end using Pillow.
 - 9 MB blob → HTTP 413 with "Image too large" detail. Text file renamed `.jpg` → HTTP 400 "not a valid image".
 - Resolver test matrix: local URL (both http and https) → path, S3/external URLs → None, `../` traversal → None, non-existent files → None, bare `/uploads/…` → path.
 
+## Iteration 18 (2026-01) — Photo Upload / Display on Materials + Reusable Uploader
+- **Backend**: `MaterialIn` gained `image_url`, `image_display_url`, `image_thumbnail_url` (all optional strings) so the three-variant response from `/api/upload/image` is stored directly on the material doc — no recomputation. Same three fields added to `StyleIn` for parity.
+- **Reusable `frontend/src/components/ImageUploader.jsx`**:
+  - Handles upload UX: client-side size+MIME pre-check (fast feedback), 8 MB cap matching Phase 1's server-side enforcement, in-flight `Uploading…` state with spinner, per-uploader error surface, "Clear Image" button.
+  - Accepts either the full `{url, display_url, thumbnail_url}` object OR a legacy plain URL string; emits the full object via `onChange` on success (parents just splat it into their form state).
+  - Preview `<img>` prefers `display_url`, falls back to `thumbnail_url`, then to the 👟 "No Image" placeholder — no broken-image icon ever shown.
+  - Companion `ImageThumb` component for table rows / BOM lists: 36 px default, lazy-loaded, thumbnail_url first with same fallback chain.
+- **Styles.jsx refactored** to use `ImageUploader` — removed the 30-line inline `onImageFile` handler + hand-rolled preview markup (which used the 5 MB client-side check that Phase 1's spec called out as the trivially-bypassed anti-pattern). Style-card image tag now prefers `display_url` with `loading="lazy"` and thumbnail-URL fallback via `onError`.
+- **Materials.jsx**:
+  - `ImageUploader` mounted as the FIRST field in the drawer (photo-first, matches Styles).
+  - New first column in the materials table with 36×36 rounded thumbnails via `ImageThumb`, or 👟 placeholder when no image set — never loads full-size images in table rows.
+- **BOM builder** (Styles drawer) now shows a 32×32 material thumbnail next to material_code/name on every BOM row, resolved from the loaded `materials` list — so identifying the right fabric/sole during BOM entry becomes visual.
+
+### Verified
+- Uploaded a 400×400 tan JPG → response has all 3 URLs, POST `/api/materials` echoes them back on subsequent GET (confirmed via curl round-trip).
+- Materials page screenshot shows the thumbnail in the new first column of the row (MAT_IMG_TEST · tan-coloured square · 36 px).
+- New-material drawer screenshot: ImageUploader is the top field, "Material Image (max 8MB)" label, 👟 placeholder, Upload/OR-URL controls.
+- Styles new-style drawer screenshot: same ImageUploader component mounts (test IDs `style-image-uploader` + `style-image-upload-label` present) — proves the extraction works without visual regression.
+
+
 
 ## Iteration 16 (2026-01) — Visual Insights Report (Profitability UI)
 - New page **`/online-profitability`** (`OnlineProfitability.jsx`) mounted in the "Online Commerce" nav group.

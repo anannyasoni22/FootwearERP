@@ -445,6 +445,11 @@ class MaterialIn(BaseModel):
     reorder_level: float = 0
     notes: Optional[str] = ""
     preferred_vendor_id: Optional[str] = ""
+    # Image URLs — filled by /api/upload/image (all three variants persisted
+    # so table thumbnails and BOM previews don't need to recompute paths).
+    image_url:           Optional[str] = ""
+    image_display_url:   Optional[str] = ""
+    image_thumbnail_url: Optional[str] = ""
 
 class BomItem(BaseModel):
     material_id: str
@@ -470,6 +475,8 @@ class StyleIn(BaseModel):
     name: str
     category: Optional[str] = "Footwear"
     image_url: Optional[str] = ""
+    image_display_url:   Optional[str] = ""
+    image_thumbnail_url: Optional[str] = ""
     description: Optional[str] = ""
     base_size: Optional[str] = "7"
     bom: List[BomItem] = []

@@ -11,6 +11,7 @@ import {
   ConfirmDialog,
 } from "../components/ui-kit";
 import { Drawer } from "./Materials";
+import ImageUploader, { ImageThumb } from "../components/ImageUploader";
 import {
   Plus,
   Trash2,
@@ -43,6 +44,8 @@ const emptyStyle = {
   name: "",
   category: "Footwear",
   image_url: "",
+  image_display_url: "",
+  image_thumbnail_url: "",
   description: "",
   base_size: "7",
   bom: [],
@@ -322,6 +325,8 @@ export default function Styles() {
           name: styleToEdit.name,
           category: styleToEdit.category,
           image_url: styleToEdit.image_url || "",
+          image_display_url: styleToEdit.image_display_url || "",
+          image_thumbnail_url: styleToEdit.image_thumbnail_url || "",
           description: styleToEdit.description || "",
           base_size: styleToEdit.base_size || "7",
           bom: styleToEdit.bom || [],
@@ -366,6 +371,8 @@ export default function Styles() {
       name: s.name,
       category: s.category,
       image_url: s.image_url || "",
+      image_display_url: s.image_display_url || "",
+      image_thumbnail_url: s.image_thumbnail_url || "",
       description: s.description || "",
       base_size: s.base_size || "7",
       bom: s.bom || [],
@@ -440,35 +447,13 @@ export default function Styles() {
     });
   };
 
-  const onImageFile = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      alert(
-        `Image too large (${(file.size / 1024 / 1024).toFixed(1)}MB). Please upload an image under 5MB.`,
-      );
-      e.target.value = "";
-      return;
-    }
-    if (!/^image\/(png|jpe?g|webp|gif)$/i.test(file.type)) {
-      alert("Only PNG, JPG, WEBP, or GIF allowed.");
-      e.target.value = "";
-      return;
-    }
-
-    const formData = new FormData();
-    formData.append("file", file);
-
-    try {
-      const res = await http.post("/upload/image", formData, {
-        headers: { "Content-Type": "multipart/form-data" },
-      });
-      setForm((f) => ({ ...f, image_url: res.data.url }));
-    } catch (err) {
-      console.error(err);
-      alert("Failed to upload image. Please try again.");
-    }
-    e.target.value = "";
+  const onImageChange = (imgObj) => {
+    setForm((f) => ({
+      ...f,
+      image_url: imgObj.url || "",
+      image_display_url: imgObj.display_url || "",
+      image_thumbnail_url: imgObj.thumbnail_url || "",
+    }));
   };
 
   const addBomRow = (material) => {
@@ -640,12 +625,21 @@ export default function Styles() {
                 className="overflow-hidden hover:border-[#C27842] transition-colors"
                 data-testid={`style-card-${s.code}`}
               >
-                {s.image_url ? (
+                {s.image_url || s.image_display_url ? (
                   <div className="h-44 bg-slate-100 border-b-2 border-slate-200 overflow-hidden">
                     <img
-                      src={s.image_url}
+                      src={s.image_display_url || s.image_url}
                       alt={s.name}
+                      loading="lazy"
                       className="w-full h-full object-cover"
+                      onError={(e) => {
+                        if (
+                          s.image_thumbnail_url &&
+                          e.currentTarget.src !== s.image_thumbnail_url
+                        ) {
+                          e.currentTarget.src = s.image_thumbnail_url;
+                        }
+                      }}
                     />
                   </div>
                 ) : (
@@ -791,70 +785,17 @@ export default function Styles() {
               />
 
               {/* Image upload */}
-              <div>
-                <div className="text-[10px] uppercase tracking-wider font-bold text-slate-600 mb-1">
-                  Style Image (max 5MB)
-                </div>
-                <div className="flex gap-3 items-start">
-                  <div className="w-28 h-28 border-2 border-dashed border-slate-300 bg-slate-50 grid place-items-center overflow-hidden flex-shrink-0">
-                    {form.image_url ? (
-                      <img
-                        src={form.image_url}
-                        alt="preview"
-                        className="w-full h-full object-cover"
-                        data-testid="image-preview"
-                      />
-                    ) : (
-                      <div className="text-[10px] uppercase tracking-wider text-slate-400 font-bold text-center px-2">
-                        No image
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex flex-col justify-center flex-1 min-w-[200px]">
-                    <div className="flex items-center gap-2 mb-2">
-                      <label
-                        className="inline-block bg-white text-slate-900 font-bold uppercase tracking-wider text-xs px-4 py-2 border-2 border-slate-300 hover:border-[#0F172A] transition-colors cursor-pointer"
-                        data-testid="image-upload-label"
-                      >
-                        <Upload className="w-3.5 h-3.5 inline -mt-0.5 mr-1" />{" "}
-                        Upload File
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp,image/gif"
-                          className="hidden"
-                          onChange={onImageFile}
-                          data-testid="image-upload-input"
-                        />
-                      </label>
-                      <span className="text-[10px] text-slate-400 font-bold">
-                        OR
-                      </span>
-                      <input
-                        type="text"
-                        placeholder="Paste image URL (e.g. OneDrive)"
-                        className="flex-1 bg-white border-2 border-slate-300 px-2 py-1.5 text-xs outline-none focus:border-slate-500"
-                        value={form.image_url}
-                        onChange={(e) => {
-                          let val = e.target.value;
-                          const srcMatch = val.match(/src=["'](.*?)["']/i);
-                          if (srcMatch && srcMatch[1]) val = srcMatch[1];
-                          setForm({ ...form, image_url: val });
-                        }}
-                      />
-                    </div>
-                    {form.image_url && (
-                      <button
-                        type="button"
-                        onClick={() => setForm({ ...form, image_url: "" })}
-                        className="text-xs uppercase tracking-wider text-slate-500 hover:text-red-600 font-bold self-start"
-                        data-testid="image-clear"
-                      >
-                        Clear Image
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
+              <ImageUploader
+                label="Style Image"
+                maxSizeMB={8}
+                testIdPrefix="style-image"
+                value={{
+                  url: form.image_url,
+                  display_url: form.image_display_url,
+                  thumbnail_url: form.image_thumbnail_url,
+                }}
+                onChange={onImageChange}
+              />
 
               {/* BOM */}
               <div>
@@ -922,12 +863,32 @@ export default function Styles() {
                       const cost =
                         ((Number(b.rate) * Number(b.quantity)) / yld) *
                         (1 + Number(b.waste_pct || 0) / 100);
+                      const material = materials.find(
+                        (m) => m.id === b.material_id,
+                      );
                       return (
                         <tr key={i} className="border-t border-slate-200">
                           <td className="px-2 py-1.5">
-                            <div className="font-mono">{b.material_code}</div>
-                            <div className="text-[10px] text-slate-500">
-                              {b.material_name}
+                            <div className="flex items-center gap-2">
+                              <ImageThumb
+                                image={{
+                                  thumbnail_url:
+                                    material?.image_thumbnail_url || "",
+                                  display_url: material?.image_display_url || "",
+                                  url: material?.image_url || "",
+                                }}
+                                size={32}
+                                alt={b.material_name}
+                                testId={`bom-thumb-${i}`}
+                              />
+                              <div>
+                                <div className="font-mono">
+                                  {b.material_code}
+                                </div>
+                                <div className="text-[10px] text-slate-500">
+                                  {b.material_name}
+                                </div>
+                              </div>
                             </div>
                           </td>
                           <td className="px-2 py-1.5">
