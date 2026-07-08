@@ -138,6 +138,23 @@ Rebuilt `POST /api/upload/image` end-to-end using Pillow.
 - New-material drawer screenshot: ImageUploader is the top field, "Material Image (max 8MB)" label, 👟 placeholder, Upload/OR-URL controls.
 - Styles new-style drawer screenshot: same ImageUploader component mounts (test IDs `style-image-uploader` + `style-image-upload-label` present) — proves the extraction works without visual regression.
 
+## Iteration 19 (2026-01) — Display Robustness sweep
+- **New `SafeImage` component** exported from `ImageUploader.jsx`. Enforces fallback chain `display_url → thumbnail_url → url → 👟 placeholder`, wraps every image in a fixed-`aspect-ratio` container (prevents layout shift while loading), and sets `loading="lazy"` on the `<img>` for grid/list contexts. Deduplicates the fallback chain so a broken URL isn't retried three times.
+- **Refactored every bare `<img>` that pointed at `image_url`** to use `SafeImage`:
+  - `Styles.jsx` — grid cards (was manual `onError` fallback → cleaner)
+  - `Costing.jsx` — style preview panel
+  - `Production.jsx` — production card image + archive-view card image
+  - `OnlineStylePipeline.jsx` — pipeline kanban card
+  - `ReadyStock.jsx` — FG-inventory card header
+  - Grep confirms **zero bare `<img>` tags remain in `pages/`** — all image display goes through `SafeImage` or `ImageThumb`.
+- **Backend response shapes** updated so consumers of `/api/style-lifecycle/list`, `/api/ready-stock/{style_id}`, and the CSV bulk-preview / bulk-upload endpoints return all three URL fields. For externally-supplied URLs (CSV `image_url` column), the raw URL is mirrored into `image_display_url` + `image_thumbnail_url` (Phase 3 spec — no Pillow re-encode for URLs we don't own; the frontend's fallback chain still finds *something* to render).
+- **ReadyStock** grouping propagates all 3 URLs into its `style` object so the card header uses the right variant.
+
+### Verified
+- Seeded 3 style rows: real-upload (3 variants), external URL (single URL), guaranteed-broken URLs (all 3 invalid). Screenshot proves each renders correctly — real image shows, external picsum photo shows, broken-URL card degrades gracefully to the 👟 placeholder without any broken-image icon. All three cards have identical aspect ratios — no layout shift.
+- Grep `<img\b` under `frontend/src/pages/` returns nothing after refactor. All image display now flows through `SafeImage` / `ImageThumb`.
+
+
 
 
 ## Iteration 16 (2026-01) — Visual Insights Report (Profitability UI)

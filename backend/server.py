@@ -1941,6 +1941,8 @@ async def list_online_styles(
             "style_code":             s.get("code"),
             "style_name":             s.get("name", ""),
             "image_url":              s.get("image_url", ""),
+            "image_display_url":      s.get("image_display_url", ""),
+            "image_thumbnail_url":    s.get("image_thumbnail_url", ""),
             "online_status":          lc.get("online_status", "draft"),
             "online_status_history":  lc.get("online_status_history", []),
             "sale_channels":          lc.get("sale_channels", []),
@@ -3049,7 +3051,9 @@ async def get_fg_inventory_by_style(request: Request, style_id: str):
             "id":    str(style["_id"]),
             "code":  style["code"],
             "name":  style.get("name", ""),
-            "image_url": style.get("image_url", ""),
+            "image_url":           style.get("image_url", ""),
+            "image_display_url":   style.get("image_display_url", ""),
+            "image_thumbnail_url": style.get("image_thumbnail_url", ""),
         },
         "rows":               out_rows,
         "colors":             sorted(colors),
@@ -3339,6 +3343,10 @@ async def bulk_upload_preview(file: UploadFile = File(...), request: Request = N
             "margin_pct": float(row.get("margin_pct", 25)) if pd.notna(row.get("margin_pct")) else 25,
             "gst_pct": float(row.get("gst_pct", 5)) if pd.notna(row.get("gst_pct")) else 5,
             "image_url": str(row.get("image_url", "")).strip() if pd.notna(row.get("image_url")) else "",
+            # Preview mirrors bulk-import: raw URL is echoed into all three
+            # variants for the frontend's SafeImage fallback chain.
+            "image_display_url":   str(row.get("image_url", "")).strip() if pd.notna(row.get("image_url")) else "",
+            "image_thumbnail_url": str(row.get("image_url", "")).strip() if pd.notna(row.get("image_url")) else "",
             "labor": labor
         })
                     
@@ -3374,6 +3382,12 @@ async def bulk_upload_styles(payload: dict, request: Request = None):
                 "margin_pct": float(row.get("margin_pct", 25)),
                 "gst_pct": float(row.get("gst_pct", 5)),
                 "image_url": row.get("image_url", ""),
+                # Bulk / CSV imports carry a single externally-supplied URL —
+                # no Pillow re-encode was run on it. Mirror the raw URL into
+                # display_url and thumbnail_url so the frontend's fallback
+                # chain still finds *something* to render (Phase 3 spec).
+                "image_display_url":   row.get("image_display_url")   or row.get("image_url", ""),
+                "image_thumbnail_url": row.get("image_thumbnail_url") or row.get("image_url", ""),
                 "created_at": now_iso(),
                 "updated_at": now_iso(),
             }

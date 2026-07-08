@@ -238,3 +238,84 @@ export function ImageThumb({
     />
   );
 }
+
+/**
+ * SafeImage — the definitive display component for style/material images in
+ * grid cards, detail drawers, and any medium-sized container.
+ *
+ * Enforces:
+ *   • fallback chain display_url → url → thumbnail_url → 👟 placeholder
+ *   • fixed aspect ratio wrapper (prevents layout shift while loading)
+ *   • loading="lazy" for grid/list contexts (dozens of thumbnails at once)
+ *   • graceful placeholder — never a broken-image icon
+ *
+ * Props:
+ *   image:       either a full {url, display_url, thumbnail_url} object OR a
+ *                bare URL string (bulk-uploaded / CSV-imported styles carry
+ *                only the raw URL — this component treats it as all three).
+ *   alt, className, testId : standard passthrough.
+ *   aspectRatio: e.g. "4/3", "1", "16/9" — tailwind arbitrary-value class
+ *                (default "4/3", matches the current card grid height).
+ *   fit:         object-fit variant, "cover" (default) or "contain".
+ */
+export function SafeImage({
+  image,
+  alt = "",
+  className = "",
+  testId,
+  aspectRatio = "4/3",
+  fit = "cover",
+}) {
+  const [errStep, setErrStep] = useState(0); // 0=try display, 1=thumb, 2=placeholder
+  const asObj =
+    typeof image === "string"
+      ? { url: image, display_url: image, thumbnail_url: image }
+      : image || {};
+
+  const chain = Array.from(
+    new Set(
+      [
+        asObj.display_url || asObj.url,
+        asObj.thumbnail_url || asObj.url,
+        asObj.url,
+      ].filter(Boolean)
+    )
+  );
+  const currentSrc = chain[errStep];
+  const showPlaceholder = !currentSrc;
+
+  const wrapperStyle = { aspectRatio };
+  const wrapperClass = `relative overflow-hidden bg-slate-100 ${className}`;
+
+  if (showPlaceholder) {
+    return (
+      <div
+        className={`${wrapperClass} grid place-items-center`}
+        style={wrapperStyle}
+        data-testid={testId}
+      >
+        <div className="text-center">
+          <div className="text-3xl mb-1">👟</div>
+          <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400 font-bold">
+            No Image
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={wrapperClass} style={wrapperStyle} data-testid={testId}>
+      <img
+        src={currentSrc}
+        alt={alt}
+        loading="lazy"
+        onError={() => {
+          if (errStep < chain.length - 1) setErrStep(errStep + 1);
+          else setErrStep(chain.length); // trigger placeholder branch on next render
+        }}
+        className={`w-full h-full ${fit === "contain" ? "object-contain" : "object-cover"}`}
+      />
+    </div>
+  );
+}

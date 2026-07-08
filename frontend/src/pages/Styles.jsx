@@ -11,7 +11,7 @@ import {
   ConfirmDialog,
 } from "../components/ui-kit";
 import { Drawer } from "./Materials";
-import ImageUploader, { ImageThumb } from "../components/ImageUploader";
+import ImageUploader, { ImageThumb, SafeImage } from "../components/ImageUploader";
 import {
   Plus,
   Trash2,
@@ -625,33 +625,17 @@ export default function Styles() {
                 className="overflow-hidden hover:border-[#C27842] transition-colors"
                 data-testid={`style-card-${s.code}`}
               >
-                {s.image_url || s.image_display_url ? (
-                  <div className="h-44 bg-slate-100 border-b-2 border-slate-200 overflow-hidden">
-                    <img
-                      src={s.image_display_url || s.image_url}
-                      alt={s.name}
-                      loading="lazy"
-                      className="w-full h-full object-cover"
-                      onError={(e) => {
-                        if (
-                          s.image_thumbnail_url &&
-                          e.currentTarget.src !== s.image_thumbnail_url
-                        ) {
-                          e.currentTarget.src = s.image_thumbnail_url;
-                        }
-                      }}
-                    />
-                  </div>
-                ) : (
-                  <div className="h-44 bg-gradient-to-br from-slate-50 to-slate-100 border-b-2 border-slate-200 grid place-items-center">
-                    <div className="text-center">
-                      <div className="text-3xl mb-1">👟</div>
-                      <div className="text-[10px] uppercase tracking-[0.2em] text-slate-400 font-bold">
-                        No Image
-                      </div>
-                    </div>
-                  </div>
-                )}
+                <SafeImage
+                  image={{
+                    url: s.image_url,
+                    display_url: s.image_display_url,
+                    thumbnail_url: s.image_thumbnail_url,
+                  }}
+                  alt={s.name}
+                  aspectRatio="16/11"
+                  className="border-b-2 border-slate-200"
+                  testId={`style-card-image-${s.code}`}
+                />
                 <div className="p-5">
                   <div className="flex items-baseline justify-between mb-2">
                     <div className="font-mono text-xs font-bold text-slate-500">

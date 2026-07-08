@@ -6,6 +6,7 @@ import {
 } from "../components/ui-kit";
 import { Drawer } from "./Materials";
 import AddStockDrawer from "./AddStockDrawer";
+import { SafeImage } from "../components/ImageUploader";
 import {
   AlertTriangle, Plus, RefreshCw, Package, History,
   Boxes, ImageOff, ChevronDown, ChevronRight, Upload,
@@ -398,10 +399,18 @@ function StyleInventoryCard({ style, rows, metric, onCellClick, onAddMovement, o
       )}
 
       {/* Header: image, style code, name, action buttons */}
-      {style.image_url ? (
-        <div className="h-28 bg-slate-100 border-b border-slate-200 overflow-hidden">
-          <img src={style.image_url} alt={style.name} className="w-full h-full object-cover" />
-        </div>
+      {style.image_url || style.image_display_url || style.image_thumbnail_url ? (
+        <SafeImage
+          image={{
+            url: style.image_url,
+            display_url: style.image_display_url,
+            thumbnail_url: style.image_thumbnail_url,
+          }}
+          alt={style.name}
+          aspectRatio="16/7"
+          className="border-b border-slate-200"
+          testId={`ready-stock-img-${style.code || style.style_code}`}
+        />
       ) : (
         <div className="h-16 bg-slate-50 border-b border-slate-200 flex items-center justify-center">
           <ImageOff className="w-6 h-6 text-slate-300" />
@@ -651,6 +660,8 @@ export default function ReadyStock() {
           code:      g.style_code,
           name:      meta.name      || g.style_code,
           image_url: meta.image_url || "",
+          image_display_url:   meta.image_display_url   || "",
+          image_thumbnail_url: meta.image_thumbnail_url || "",
         },
         rows: g.rows,
       };

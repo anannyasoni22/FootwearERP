@@ -5,6 +5,7 @@ import {
   Input, Select, Badge,
 } from "../components/ui-kit";
 import { Drawer } from "./Materials";
+import { SafeImage } from "../components/ImageUploader";
 import {
   Layers, ChevronRight, RefreshCw, Search, Rocket, Archive, TrendingDown,
   ImageOff, ExternalLink, Save, X, Plus, AlertTriangle, CheckCircle2,
@@ -408,10 +409,17 @@ function StyleCard({ card, onAdvance, onEdit }) {
       data-testid={`pipeline-card-${card.style_code}`}
     >
       {/* Image / photo slot */}
-      {card.image_url ? (
-        <div className="h-24 bg-slate-100 overflow-hidden">
-          <img src={card.image_url} alt={card.style_name} className="w-full h-full object-cover" />
-        </div>
+      {card.image_url || card.image_display_url || card.image_thumbnail_url ? (
+        <SafeImage
+          image={{
+            url: card.image_url,
+            display_url: card.image_display_url,
+            thumbnail_url: card.image_thumbnail_url,
+          }}
+          alt={card.style_name}
+          aspectRatio="16/8"
+          testId={`pipeline-img-${card.style_code}`}
+        />
       ) : (
         <div className="h-14 bg-slate-50 border-b border-slate-100 flex items-center justify-center">
           <ImageOff className="w-5 h-5 text-slate-300" />
