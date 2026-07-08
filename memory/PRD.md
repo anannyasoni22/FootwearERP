@@ -154,6 +154,31 @@ Rebuilt `POST /api/upload/image` end-to-end using Pillow.
 - Seeded 3 style rows: real-upload (3 variants), external URL (single URL), guaranteed-broken URLs (all 3 invalid). Screenshot proves each renders correctly — real image shows, external picsum photo shows, broken-URL card degrades gracefully to the 👟 placeholder without any broken-image icon. All three cards have identical aspect ratios — no layout shift.
 - Grep `<img\b` under `frontend/src/pages/` returns nothing after refactor. All image display now flows through `SafeImage` / `ImageThumb`.
 
+## Iteration 20 (2026-01) — PDF/Printing image loader (core bug fix)
+The reported defect: Production Cards printed "No Image" for every style, because `pdf_card._img_from_dataurl` accepted **only** `data:image/...` URLs and every uploaded photo is stored as a plain HTTPS URL.
+- **New shared module `backend/pdf_image.py`** — one implementation, every PDF generator shares it, no more copy-paste drift.
+  - `load_image_for_pdf(image_or_style, max_h_mm, max_w_mm) -> reportlab Image | None`
+  - Accepts a full style/image dict (`{url, image_url, display_url, image_display_url, thumbnail_url, image_thumbnail_url}` — every key the codebase actually produces) or a bare URL string, so both new-shape and legacy-shape callers work.
+  - Fallback chain that also **derives** `.../display.jpg` and `.../thumb.jpg` from a legacy `.../original.jpg` URL, so pre-Phase-1 rows on the new Pillow-generated tree still get the small variant.
+  - **Smallest-variant picker**: for print boxes ≤ 20 mm picks `thumbnail` first, otherwise `display` first — a 46 mm Production Card box no longer downloads a 1600 px original.
+  - **Three fetch paths**: `data:image/…` (base64 decode), local `/uploads/…` (reads straight off disk via Phase-1's `resolve_local_upload_path` — no self-HTTP round-trip that would deadlock uvicorn), external HTTPS (`requests.get` with 5s timeout).
+  - **Never raises** — every failure returns `None` so PDF generation continues with the No-Image placeholder instead of 500-ing on one dead link.
+  - **In-process byte cache** (bounded FIFO, 128 entries, `clear_cache()` exported) so generating a batch of Production Cards for the same style hits S3 / disk exactly once.
+- **`pdf_card.py`**:
+  - `_img_from_dataurl` kept as a thin backward-compat wrapper delegating to `load_image_for_pdf` (any external caller of the old symbol keeps working).
+  - Call site at line 84 now passes the whole `style` dict, not just `style.image_url`, so the helper can pick the display variant.
+- **Grep of every other PDF generator** (`pdf_docs.py`, `pdf_payroll.py`, `pdf_procurement.py`, `packing_list.py`) confirms **no other generator embeds images today** — no latent copies of the bug. Future generators must import from `pdf_image` (spec).
+
+### Verified
+- Unit-level: 7-scenario suite through `load_image_for_pdf()` — local dict, bare local URL, external URL, `None`, unreachable URL, derived display fallback, data-URL — all 7 return the expected `Image` or `None`.
+- End-to-end: 4 Production Card PDFs generated:
+  1. **local upload** — `embedded_image=True`, 22 KB (uses `display.jpg` — smaller than the pre-fix would have been)
+  2. **external URL** (picsum) — `embedded_image=True`, 42 KB
+  3. **no image** — `embedded_image=False`, 4.5 KB, No-Image placeholder box drawn
+  4. **all-broken URLs** — `embedded_image=False`, 4.5 KB, gracefully fell through to placeholder, no exception thrown
+- The core reported bug — "photos never print on Production Cards" — is fixed.
+
+
 
 
 
